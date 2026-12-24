@@ -20,6 +20,12 @@ __pycache__/
 # Logs
 *.log
 
+# SQLite
+bot_data.db
+*.db
+*.db-wal
+*.db-shm
+
 # OS / editor
 .DS_Store
 .idea/

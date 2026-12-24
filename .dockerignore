@@ -5,3 +5,7 @@ __pycache__/
 .env
 *.log
 .git/
+*.db
+*.db-wal
+*.db-shm
+tests/
