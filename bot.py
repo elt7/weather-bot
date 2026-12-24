@@ -2,6 +2,8 @@
 """Bot de clima para o Telegram (pt-BR).
 
 Usa a API gratuita Open-Meteo (geocodificação + previsão), sem chave de API.
+Se a Open-Meteo falhar (limite, rede, timeout ou payload inválido), o bot
+recorre automaticamente ao MET Norway (previsão) e ao Nominatim (cidades).
 A única configuração necessária é o TELEGRAM_BOT_TOKEN (token do @BotFather).
 """
 
@@ -11,11 +13,12 @@ import asyncio
 import hashlib
 import html
 import logging
+import math
 import os
 import sys
 import time
 from collections import OrderedDict
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -40,11 +43,16 @@ logger = logging.getLogger(__name__)
 
 GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+MET_NORWAY_URL = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
+NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
 REVERSE_GEOCODE_URL = "https://nominatim.openstreetmap.org/reverse"
+# MET Norway e Nominatim exigem um User-Agent identificável, com URL de contato.
+USER_AGENT = "telegram-weather-bot/1.1 (+https://github.com/elt7/weather-bot)"
 HTTP_TIMEOUT = 10.0
 REVERSE_GEOCODE_TIMEOUT = 2.5  # Nominatim lento nunca deve atrasar a resposta
 CALLBACK_PREFIX = "prev:"
 CACHE_TTL = 3600.0  # 1 hora
+FORECAST_CACHE_TTL = 600.0  # 10 minutos
 CACHE_MAXSIZE = 1000
 
 # Códigos WMO (weather_code) -> (descrição em pt-BR, emoji)
@@ -77,6 +85,82 @@ WMO_CODES: dict[int, tuple[str, str]] = {
     95: ("Trovoada", "⛈️"),
     96: ("Trovoada com granizo fraco", "⛈️"),
     99: ("Trovoada com granizo forte", "⛈️"),
+}
+
+# Símbolos MET Norway (sem sufixo _day/_night/_polartwilight) -> código WMO
+MET_SYMBOL_TO_WMO: dict[str, int] = {
+    "clearsky": 0,
+    "fair": 1,
+    "partlycloudy": 2,
+    "cloudy": 3,
+    "fog": 45,
+    "lightrain": 61,
+    "rain": 63,
+    "heavyrain": 65,
+    "lightrainshowers": 80,
+    "rainshowers": 81,
+    "heavyrainshowers": 82,
+    "lightrainandthunder": 95,
+    "rainandthunder": 95,
+    "heavyrainandthunder": 96,
+    "lightrainshowersandthunder": 95,
+    "rainshowersandthunder": 95,
+    "heavyrainshowersandthunder": 99,
+    "lightsleet": 56,
+    "sleet": 66,
+    "heavysleet": 67,
+    "lightsleetshowers": 56,
+    "sleetshowers": 66,
+    "heavysleetshowers": 67,
+    "lightsleetandthunder": 95,
+    "sleetandthunder": 96,
+    "heavysleetandthunder": 99,
+    "lightssleetshowersandthunder": 95,
+    "sleetshowersandthunder": 96,
+    "heavysleetshowersandthunder": 99,
+    "lightsnow": 71,
+    "snow": 73,
+    "heavysnow": 75,
+    "lightsnowshowers": 85,
+    "snowshowers": 85,
+    "heavysnowshowers": 86,
+    "lightsnowandthunder": 95,
+    "snowandthunder": 95,
+    "heavysnowandthunder": 96,
+    "lightssnowshowersandthunder": 95,
+    "snowshowersandthunder": 95,
+    "heavysnowshowersandthunder": 96,
+}
+
+WMO_SEVERITY: dict[int, int] = {
+    0: 0,
+    1: 1,
+    2: 2,
+    3: 3,
+    45: 4,
+    48: 5,
+    51: 6,
+    53: 7,
+    55: 8,
+    56: 8,
+    57: 9,
+    61: 10,
+    63: 11,
+    65: 12,
+    66: 11,
+    67: 12,
+    71: 10,
+    73: 11,
+    75: 12,
+    77: 9,
+    80: 10,
+    81: 11,
+    82: 13,
+    85: 10,
+    86: 12,
+    95: 14,
+    96: 15,
+    99: 16,
 }
 
 WEEKDAYS_PT = [
@@ -121,6 +205,22 @@ class WeatherError(Exception):
 
 class CityNotFoundError(WeatherError):
     pass
+
+
+class ProviderError(Exception):
+    """Falha de um provedor externo (HTTP, rede, timeout ou payload inválido)."""
+
+    def __init__(
+        self,
+        provider: str,
+        detail: str,
+        status: int | None = None,
+        timeout: bool = False,
+    ) -> None:
+        super().__init__(detail)
+        self.provider = provider
+        self.status = status
+        self.timeout = timeout
 
 
 # --------------------------------------------------------------------------- #
@@ -168,6 +268,98 @@ def format_day(iso_date: str, index: int) -> str:
     return f"{label}, {d.strftime('%d/%m')}"
 
 
+def _daily_value(daily: dict, key: str, index: int):
+    values = daily.get(key) or []
+    return values[index] if index < len(values) else None
+
+
+def format_rain(daily: dict, index: int, *, forecast: bool = False) -> str:
+    """Linha de chuva: probabilidade (Open-Meteo) ou milímetros (MET Norway)."""
+    probability = _daily_value(daily, "precipitation_probability_max", index)
+    if probability is not None:
+        label = "Chance de chuva" if forecast else "Probabilidade de chuva"
+        return f"☔ {label}: {fmt_number(probability, '%')}"
+    amount = _daily_value(daily, "precipitation_sum", index)
+    if amount is None:
+        label = "Chance de chuva" if forecast else "Probabilidade de chuva"
+        return f"☔ {label}: —"
+    if amount < 0.05:
+        return "☔ Chuva: sem precipitação prevista"
+    return f"☔ Chuva prevista: {fmt_number(amount, 'mm', 1)}"
+
+
+def heat_index_celsius(temp_c: float, humidity: float) -> float:
+    """Índice de calor da NOAA/NWS, em °C (fórmula de Rothfusz)."""
+    temp_f = temp_c * 9.0 / 5.0 + 32.0
+    rh = humidity
+    if temp_f < 80.0:
+        simple = 0.5 * (temp_f + 61.0 + (temp_f - 68.0) * 1.2 + rh * 0.094)
+        if simple < 80.0:
+            return (simple - 32.0) * 5.0 / 9.0
+    heat_f = (
+        -42.379
+        + 2.04901523 * temp_f
+        + 10.14333127 * rh
+        - 0.22475541 * temp_f * rh
+        - 0.00683783 * temp_f * temp_f
+        - 0.05481717 * rh * rh
+        + 0.00122874 * temp_f * temp_f * rh
+        + 0.00085282 * temp_f * rh * rh
+        - 0.00000199 * temp_f * temp_f * rh * rh
+    )
+    if rh < 13.0 and 80.0 <= temp_f <= 112.0:
+        heat_f -= ((13.0 - rh) / 4.0) * math.sqrt((17.0 - abs(temp_f - 95.0)) / 17.0)
+    elif rh > 85.0 and 80.0 <= temp_f <= 87.0:
+        heat_f += ((rh - 85.0) / 10.0) * ((87.0 - temp_f) / 5.0)
+    return (heat_f - 32.0) * 5.0 / 9.0
+
+
+def wind_chill_celsius(temp_c: float, wind_kmh: float) -> float:
+    """Sensação térmica por vento (NWS), válida para frio e vento >= 4,8 km/h."""
+    return (
+        13.12
+        + 0.6215 * temp_c
+        - 11.37 * (wind_kmh ** 0.16)
+        + 0.3965 * temp_c * (wind_kmh ** 0.16)
+    )
+
+
+def steadman_apparent_temperature(temp_c: float, humidity: float, wind_kmh: float) -> float:
+    """Temperatura aparente de Steadman (BOM): umidade + vento."""
+    vapor = (humidity / 100.0) * 6.105 * math.exp(17.27 * temp_c / (237.7 + temp_c))
+    wind_ms = wind_kmh / 3.6
+    return temp_c + 0.33 * vapor - 0.70 * wind_ms - 4.00
+
+
+def apparent_temperature(
+    temp_c: float | None,
+    humidity: float | None,
+    wind_kmh: float | None,
+) -> float | None:
+    """Sensação térmica: wind chill no frio, índice de calor no calor, Steadman no meio."""
+    if temp_c is None:
+        return None
+    temp = float(temp_c)
+    rh = 50.0 if humidity is None else max(0.0, min(100.0, float(humidity)))
+    wind = 0.0 if wind_kmh is None else max(0.0, float(wind_kmh))
+    if temp <= 10.0 and wind >= 4.8:
+        return wind_chill_celsius(temp, wind)
+    if temp >= 26.7:
+        return heat_index_celsius(temp, rh)
+    return steadman_apparent_temperature(temp, rh, wind)
+
+
+def met_symbol_to_wmo(symbol_code: str | None) -> int | None:
+    if not symbol_code:
+        return None
+    base = symbol_code
+    for suffix in ("_day", "_night", "_polartwilight"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    return MET_SYMBOL_TO_WMO.get(base)
+
+
 # --------------------------------------------------------------------------- #
 # Acesso às APIs
 # --------------------------------------------------------------------------- #
@@ -209,6 +401,8 @@ class TTLCache:
 geocode_cache = TTLCache()
 # (lat, lon) arredondados -> dict do lugar {name, admin1, country}
 place_cache = TTLCache()
+# (lat, lon) arredondados -> previsão já normalizada (Open-Meteo ou MET Norway)
+forecast_cache = TTLCache(ttl=FORECAST_CACHE_TTL)
 
 _http_client: httpx.AsyncClient | None = None
 
@@ -219,7 +413,7 @@ def get_http_client() -> httpx.AsyncClient:
     if _http_client is None or _http_client.is_closed:
         _http_client = httpx.AsyncClient(
             timeout=HTTP_TIMEOUT,
-            headers={"User-Agent": "telegram-weather-bot/1.0 (pt-BR)"},
+            headers={"User-Agent": USER_AGENT},
             limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
         )
     return _http_client
@@ -242,18 +436,164 @@ def remember_place(lat: float, lon: float, place: dict) -> None:
         place_cache.set(coord_key(lat, lon), dict(place))
 
 
-async def _get_json(url: str, params: dict, timeout: float | None = None) -> dict:
+def _status_label(status: int | None) -> str:
+    return str(status) if status is not None else "n/a"
+
+
+async def _request_json(
+    url: str,
+    params: dict,
+    *,
+    provider: str,
+    timeout: float | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[Any, int]:
+    """GET JSON. Levanta ProviderError em falha HTTP, rede, timeout ou JSON inválido."""
     client = get_http_client()
-    kwargs = {} if timeout is None else {"timeout": timeout}
+    kwargs: dict[str, Any] = {}
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    if headers:
+        kwargs["headers"] = headers
     try:
         response = await client.get(url, params=params, **kwargs)
-        response.raise_for_status()
-        return response.json()
     except httpx.TimeoutException as exc:
-        raise WeatherError(MSG_TIMEOUT) from exc
-    except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("Falha ao consultar %s: %s", url, exc)
-        raise WeatherError(MSG_API_ERROR) from exc
+        raise ProviderError(provider, f"timeout: {exc}", timeout=True) from exc
+    except httpx.HTTPError as exc:
+        raise ProviderError(provider, f"erro de rede: {exc}") from exc
+
+    status = response.status_code
+    if status >= 400:
+        raise ProviderError(provider, f"HTTP {status}", status=status)
+    if status == 203:
+        logger.warning("Provedor %s retornou HTTP 203 (produto depreciado).", provider)
+    try:
+        return response.json(), status
+    except ValueError as exc:
+        raise ProviderError(provider, f"JSON inválido (HTTP {status})", status=status) from exc
+
+
+def _open_meteo_forecast_valid(data: Any) -> bool:
+    if not isinstance(data, dict) or data.get("error"):
+        return False
+    current = data.get("current")
+    daily = data.get("daily")
+    if not isinstance(current, dict) or not isinstance(daily, dict):
+        return False
+    if current.get("temperature_2m") is None:
+        return False
+    times = daily.get("time") or []
+    return bool(times)
+
+
+def _met_forecast_valid(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    properties = data.get("properties")
+    if not isinstance(properties, dict):
+        return False
+    timeseries = properties.get("timeseries")
+    return isinstance(timeseries, list) and bool(timeseries)
+
+
+def nominatim_headers() -> dict[str, str]:
+    return {"User-Agent": USER_AGENT, "Accept": "application/json"}
+
+
+def met_norway_headers() -> dict[str, str]:
+    return {"User-Agent": USER_AGENT, "Accept": "application/json"}
+
+
+def place_from_nominatim(item: dict) -> dict | None:
+    """Converte um resultado Nominatim no mesmo formato da Open-Meteo."""
+    try:
+        lat = float(item["lat"])
+        lon = float(item["lon"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    address = item.get("address") or {}
+    name = (
+        address.get("city")
+        or address.get("town")
+        or address.get("village")
+        or address.get("municipality")
+        or item.get("name")
+        or address.get("county")
+    )
+    if not name:
+        return None
+    return {
+        "name": name,
+        "admin1": address.get("state"),
+        "country": address.get("country"),
+        "latitude": lat,
+        "longitude": lon,
+    }
+
+
+async def _open_meteo_geocode(name: str) -> list:
+    data, status = await _request_json(
+        GEOCODING_URL,
+        {"name": name, "count": 1, "language": "pt", "format": "json"},
+        provider="Open-Meteo Geocoding",
+    )
+    if not isinstance(data, dict):
+        raise ProviderError(
+            "Open-Meteo Geocoding",
+            f"payload inválido (HTTP {status})",
+            status=status,
+        )
+    return data.get("results") or []
+
+
+async def _nominatim_geocode(city: str) -> dict | None:
+    last_error: ProviderError | None = None
+    for attempt in range(2):
+        try:
+            data, status = await _request_json(
+                NOMINATIM_SEARCH_URL,
+                {
+                    "q": city,
+                    "format": "jsonv2",
+                    "limit": 1,
+                    "addressdetails": 1,
+                    "accept-language": "pt-BR",
+                },
+                provider="Nominatim Search",
+                headers=nominatim_headers(),
+            )
+            break
+        except ProviderError as exc:
+            last_error = exc
+            retryable = exc.timeout or (exc.status is not None and exc.status >= 429)
+            if attempt == 0 and retryable:
+                logger.warning(
+                    "Nominatim Search falhou (HTTP %s): %s. Tentando novamente.",
+                    _status_label(exc.status),
+                    exc,
+                )
+                await asyncio.sleep(1.1)
+                continue
+            raise
+    else:
+        raise last_error or ProviderError("Nominatim Search", "falha desconhecida")
+
+    if not isinstance(data, list):
+        raise ProviderError(
+            "Nominatim Search",
+            f"payload inválido (HTTP {status})",
+            status=status,
+        )
+    if not data:
+        return None
+    place = place_from_nominatim(data[0] if isinstance(data[0], dict) else {})
+    if place is None:
+        raise ProviderError(
+            "Nominatim Search",
+            f"resultado incompleto (HTTP {status})",
+            status=status,
+        )
+    return place
 
 
 async def geocode_city(city: str) -> dict:
@@ -270,21 +610,50 @@ async def geocode_city(city: str) -> dict:
 
 
 async def _geocode_city_uncached(city: str) -> dict:
-    data = await _get_json(
-        GEOCODING_URL,
-        {"name": city, "count": 1, "language": "pt", "format": "json"},
-    )
-    results = data.get("results") or []
-    # "Belém, PA" pode não ser encontrado; tenta só a parte antes da vírgula.
-    if not results and "," in city:
-        data = await _get_json(
-            GEOCODING_URL,
-            {"name": city.split(",")[0].strip(), "count": 1, "language": "pt", "format": "json"},
-        )
-        results = data.get("results") or []
-    if not results:
+    primary_error: ProviderError | None = None
+    try:
+        results = await _open_meteo_geocode(city)
+        # "Belém, PA" pode não ser encontrado; tenta só a parte antes da vírgula.
+        if not results and "," in city:
+            results = await _open_meteo_geocode(city.split(",")[0].strip())
+        if results:
+            return results[0]
+        # Resultado vazio genuíno: a cidade realmente não foi encontrada.
         raise CityNotFoundError(city)
-    return results[0]
+    except CityNotFoundError:
+        raise
+    except ProviderError as exc:
+        primary_error = exc
+        logger.warning(
+            "Falha no provedor %s (HTTP %s): %s. Tentando fallback Nominatim Search.",
+            exc.provider,
+            _status_label(exc.status),
+            exc,
+        )
+
+    try:
+        place = await _nominatim_geocode(city)
+        if place is None and "," in city:
+            await asyncio.sleep(1.1)  # política do Nominatim: no máximo 1 req/s
+            place = await _nominatim_geocode(city.split(",")[0].strip())
+    except ProviderError as fallback_exc:
+        logger.warning(
+            "Falha no fallback Nominatim Search (HTTP %s): %s",
+            _status_label(fallback_exc.status),
+            fallback_exc,
+        )
+        if primary_error and primary_error.timeout and fallback_exc.timeout:
+            raise WeatherError(MSG_TIMEOUT) from fallback_exc
+        raise WeatherError(MSG_API_ERROR) from fallback_exc
+
+    if place is None:
+        raise CityNotFoundError(city)
+    logger.info(
+        "Fallback Nominatim Search OK (HTTP 200) para a cidade %s -> %s",
+        city,
+        place_label(place),
+    )
+    return place
 
 
 async def reverse_geocode(lat: float, lon: float) -> dict:
@@ -303,12 +672,18 @@ async def reverse_geocode(lat: float, lon: float) -> dict:
                 "zoom": 10,
                 "accept-language": "pt-BR",
             },
+            headers=nominatim_headers(),
             timeout=REVERSE_GEOCODE_TIMEOUT,
         )
         response.raise_for_status()
         data = response.json()
     except (httpx.HTTPError, ValueError) as exc:
-        logger.info("Geocodificação reversa indisponível: %s", exc)
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        logger.info(
+            "Geocodificação reversa Nominatim indisponível (HTTP %s): %s",
+            _status_label(status),
+            exc,
+        )
         return fallback
     address = data.get("address") or {}
     name = (
@@ -337,9 +712,8 @@ async def reverse_geocode_bounded(lat: float, lon: float) -> dict:
         return {"name": "Sua localização"}
 
 
-async def fetch_forecast(lat: float, lon: float) -> dict:
-    """Busca tempo atual + previsão diária de 5 dias."""
-    return await _get_json(
+async def _fetch_open_meteo_forecast(lat: float, lon: float) -> tuple[dict, int]:
+    data, status = await _request_json(
         FORECAST_URL,
         {
             "latitude": lat,
@@ -352,7 +726,238 @@ async def fetch_forecast(lat: float, lon: float) -> dict:
             "forecast_days": 5,
             "wind_speed_unit": "kmh",
         },
+        provider="Open-Meteo",
     )
+    if not _open_meteo_forecast_valid(data):
+        raise ProviderError(
+            "Open-Meteo",
+            f"payload inválido (HTTP {status})",
+            status=status,
+        )
+    return data, status
+
+
+def _parse_utc(timestamp: str) -> datetime:
+    return datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+
+
+def approx_utc_offset_hours(lon: float) -> int:
+    """Fuso aproximado a partir da longitude (UTC-4 para Manaus / Ji-Paraná)."""
+    return max(-12, min(14, int(round(float(lon) / 15.0))))
+
+
+def _step_symbol(step_data: dict) -> str | None:
+    for key in ("next_1_hours", "next_6_hours", "next_12_hours"):
+        block = step_data.get(key) or {}
+        symbol = (block.get("summary") or {}).get("symbol_code")
+        if symbol:
+            return symbol
+    return None
+
+
+def _step_precip_details(step_data: dict) -> dict:
+    next_1 = step_data.get("next_1_hours") or {}
+    if next_1:
+        return next_1.get("details") or {}
+    next_6 = step_data.get("next_6_hours") or {}
+    return next_6.get("details") or {}
+
+
+def _dominant_wmo(codes: list[int]) -> int | None:
+    if not codes:
+        return None
+    counts: dict[int, int] = {}
+    for code in codes:
+        counts[code] = counts.get(code, 0) + 1
+    return max(counts, key=lambda code: (counts[code], WMO_SEVERITY.get(code, 0)))
+
+
+def normalize_met_forecast(payload: dict, lat: float, lon: float) -> dict:
+    """Converte o compact do MET Norway no formato usado por format_current/forecast."""
+    timeseries = ((payload.get("properties") or {}).get("timeseries")) or []
+    if not timeseries:
+        raise ProviderError("MET Norway", "timeseries vazio")
+
+    offset = approx_utc_offset_hours(lon)
+    now_utc = datetime.now(timezone.utc)
+
+    current_step = timeseries[0]
+    for step in timeseries:
+        try:
+            step_time = _parse_utc(step["time"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if step_time <= now_utc:
+            current_step = step
+        else:
+            break
+
+    instant = ((current_step.get("data") or {}).get("instant") or {}).get("details") or {}
+    temp = instant.get("air_temperature")
+    humidity = instant.get("relative_humidity")
+    wind_ms = instant.get("wind_speed")
+    wind_kmh = None if wind_ms is None else float(wind_ms) * 3.6
+    current = {
+        "temperature_2m": temp,
+        "relative_humidity_2m": humidity,
+        "apparent_temperature": apparent_temperature(temp, humidity, wind_kmh),
+        "weather_code": met_symbol_to_wmo(_step_symbol(current_step.get("data") or {})),
+        "wind_speed_10m": wind_kmh,
+    }
+
+    days: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    for step in timeseries:
+        try:
+            local_dt = _parse_utc(step["time"]) + timedelta(hours=offset)
+        except (KeyError, TypeError, ValueError):
+            continue
+        iso_date = local_dt.date().isoformat()
+        bucket = days.setdefault(
+            iso_date,
+            {
+                "temps": [],
+                "feels": [],
+                "day_codes": [],
+                "all_codes": [],
+                "precip": 0.0,
+                "saw_precip": False,
+                "max_prob": None,
+            },
+        )
+        details = ((step.get("data") or {}).get("instant") or {}).get("details") or {}
+        step_temp = details.get("air_temperature")
+        step_humidity = details.get("relative_humidity")
+        step_wind_ms = details.get("wind_speed")
+        step_wind_kmh = None if step_wind_ms is None else float(step_wind_ms) * 3.6
+        if step_temp is not None:
+            bucket["temps"].append(float(step_temp))
+            feels = apparent_temperature(step_temp, step_humidity, step_wind_kmh)
+            if feels is not None:
+                bucket["feels"].append(feels)
+        wmo = met_symbol_to_wmo(_step_symbol(step.get("data") or {}))
+        if wmo is not None:
+            bucket["all_codes"].append(wmo)
+            if 6 <= local_dt.hour < 18:
+                bucket["day_codes"].append(wmo)
+        precip_details = _step_precip_details(step.get("data") or {})
+        amount = precip_details.get("precipitation_amount")
+        if amount is not None:
+            bucket["precip"] += float(amount)
+            bucket["saw_precip"] = True
+        prob = precip_details.get("probability_of_precipitation")
+        if prob is not None:
+            current_max = bucket["max_prob"]
+            bucket["max_prob"] = float(prob) if current_max is None else max(current_max, float(prob))
+
+    local_today = (now_utc + timedelta(hours=offset)).date().isoformat()
+    selected_dates = [iso for iso in days if iso >= local_today][:5]
+    if not selected_dates:
+        selected_dates = list(days.keys())[:5]
+
+    daily = {
+        "time": [],
+        "weather_code": [],
+        "temperature_2m_max": [],
+        "temperature_2m_min": [],
+        "apparent_temperature_max": [],
+        "apparent_temperature_min": [],
+        "precipitation_probability_max": [],
+        "precipitation_sum": [],
+    }
+    for iso_date in selected_dates:
+        bucket = days[iso_date]
+        codes = bucket["day_codes"] or bucket["all_codes"]
+        daily["time"].append(iso_date)
+        daily["weather_code"].append(_dominant_wmo(codes))
+        daily["temperature_2m_max"].append(max(bucket["temps"]) if bucket["temps"] else None)
+        daily["temperature_2m_min"].append(min(bucket["temps"]) if bucket["temps"] else None)
+        daily["apparent_temperature_max"].append(max(bucket["feels"]) if bucket["feels"] else None)
+        daily["apparent_temperature_min"].append(min(bucket["feels"]) if bucket["feels"] else None)
+        daily["precipitation_probability_max"].append(bucket["max_prob"])
+        daily["precipitation_sum"].append(bucket["precip"] if bucket["saw_precip"] else None)
+
+    if current["temperature_2m"] is None or not daily["time"]:
+        raise ProviderError("MET Norway", "não foi possível normalizar a previsão")
+
+    return {
+        "latitude": lat,
+        "longitude": lon,
+        "timezone_offset_hours": offset,
+        "current": current,
+        "daily": daily,
+        "provider": "MET Norway",
+    }
+
+
+async def _fetch_met_norway_forecast(lat: float, lon: float) -> tuple[dict, int]:
+    lat_r, lon_r = coord_key(lat, lon)
+    data, status = await _request_json(
+        MET_NORWAY_URL,
+        {"lat": lat_r, "lon": lon_r},
+        provider="MET Norway",
+        headers=met_norway_headers(),
+    )
+    if not _met_forecast_valid(data):
+        raise ProviderError(
+            "MET Norway",
+            f"payload inválido (HTTP {status})",
+            status=status,
+        )
+    return normalize_met_forecast(data, lat_r, lon_r), status
+
+
+async def fetch_forecast(lat: float, lon: float) -> dict:
+    """Busca tempo atual + previsão diária de 5 dias, com cache e fallback."""
+    key = coord_key(lat, lon)
+    cached = forecast_cache.get(key)
+    if cached is not None:
+        logger.info(
+            "Cache de previsão HIT para (%.4f, %.4f); nenhuma API de clima foi consultada.",
+            key[0],
+            key[1],
+        )
+        return cached
+
+    primary_error: ProviderError | None = None
+    try:
+        data, status = await _fetch_open_meteo_forecast(lat, lon)
+        data = dict(data)
+        data["provider"] = "Open-Meteo"
+        forecast_cache.set(key, data)
+        logger.info(
+            "Previsão Open-Meteo OK (HTTP %s) para (%.4f, %.4f).",
+            status,
+            key[0],
+            key[1],
+        )
+        return data
+    except ProviderError as exc:
+        primary_error = exc
+        logger.warning(
+            "Falha no provedor Open-Meteo (HTTP %s): %s. Tentando fallback MET Norway.",
+            _status_label(exc.status),
+            exc,
+        )
+
+    try:
+        data, status = await _fetch_met_norway_forecast(lat, lon)
+        forecast_cache.set(key, data)
+        logger.info(
+            "Fallback MET Norway OK (HTTP %s) para (%.4f, %.4f).",
+            status,
+            key[0],
+            key[1],
+        )
+        return data
+    except ProviderError as fallback_exc:
+        logger.warning(
+            "Falha no fallback MET Norway (HTTP %s): %s",
+            _status_label(fallback_exc.status),
+            fallback_exc,
+        )
+        if primary_error and primary_error.timeout and fallback_exc.timeout:
+            raise WeatherError(MSG_TIMEOUT) from fallback_exc
+        raise WeatherError(MSG_API_ERROR) from fallback_exc
 
 
 # --------------------------------------------------------------------------- #
@@ -377,7 +982,7 @@ def format_current(place: dict, data: dict) -> str:
         "",
         f"📅 <b>Hoje:</b> mín. {fmt_temp(today('temperature_2m_min'))} / "
         f"máx. {fmt_temp(today('temperature_2m_max'))}",
-        f"☔ Probabilidade de chuva: {fmt_number(today('precipitation_probability_max'), '%')}",
+        format_rain(daily, 0),
     ]
     return "\n".join(lines)
 
@@ -397,7 +1002,7 @@ def format_forecast(place: dict, data: dict) -> str:
             f"🌡️ Mín. {fmt_temp(val('temperature_2m_min'))} / Máx. {fmt_temp(val('temperature_2m_max'))}",
             f"🥵 Sensação: mín. {fmt_temp(val('apparent_temperature_min'))} / "
             f"máx. {fmt_temp(val('apparent_temperature_max'))}",
-            f"☔ Chance de chuva: {fmt_number(val('precipitation_probability_max'), '%')}",
+            format_rain(daily, i, forecast=True),
         ]
     return "\n".join(lines)
 
