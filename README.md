@@ -2,7 +2,7 @@
 
 Bot em Python que mostra o **tempo atual**, a **sensação térmica**, umidade, vento, chance de chuva e a **previsão para os próximos 5 dias** de qualquer cidade.
 
-Os dados de clima vêm da [Open-Meteo](https://open-meteo.com/), que é gratuita e **não exige chave de API**. Você só precisa do token do seu bot no Telegram.
+Os dados de clima vêm da [Open-Meteo](https://open-meteo.com/), que é gratuita e **não exige chave de API**. Se a Open-Meteo falhar (por exemplo, limite de uso no plano Free do Render), o bot usa automaticamente o [MET Norway](https://api.met.no/) para a previsão e o [Nominatim](https://nominatim.openstreetmap.org/) para buscar cidades. Você só precisa do token do seu bot no Telegram.
 
 ## O que o bot faz
 
@@ -99,3 +99,5 @@ Dicas:
 ## Observação
 
 Para descobrir o nome da cidade a partir de uma localização enviada, o bot consulta o serviço gratuito Nominatim (OpenStreetMap). Se esse serviço não responder, o clima continua sendo mostrado normalmente, apenas sem o nome da cidade.
+
+As previsões ficam em cache por 10 minutos, então o botão **📅 Previsão 5 dias** reaproveita a consulta recém-feita.
