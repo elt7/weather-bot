@@ -9,7 +9,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY bot.py .
+COPY bot.py db.py .
 
 # Em modo webhook a plataforma define a porta pela variável PORT
 EXPOSE 10000

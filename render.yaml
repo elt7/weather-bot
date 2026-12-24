@@ -13,3 +13,5 @@ services:
         sync: false   # cole o token do @BotFather no painel do Render
       - key: WEBHOOK_URL
         sync: false   # ex.: https://telegram-weather-bot.onrender.com
+      - key: DB_PATH
+        value: ./bot_data.db

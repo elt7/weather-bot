@@ -15,15 +15,24 @@ import html
 import logging
 import math
 import os
+import re
 import sys
 import time
 from collections import OrderedDict
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from dotenv import load_dotenv
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
@@ -33,6 +42,8 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+
+import db
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -47,13 +58,24 @@ MET_NORWAY_URL = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
 NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
 REVERSE_GEOCODE_URL = "https://nominatim.openstreetmap.org/reverse"
 # MET Norway e Nominatim exigem um User-Agent identificável, com URL de contato.
-USER_AGENT = "telegram-weather-bot/1.1 (+https://github.com/elt7/weather-bot)"
+USER_AGENT = "telegram-weather-bot/1.2 (+https://github.com/elt7/weather-bot)"
 HTTP_TIMEOUT = 10.0
 REVERSE_GEOCODE_TIMEOUT = 2.5  # Nominatim lento nunca deve atrasar a resposta
-CALLBACK_PREFIX = "prev:"
 CACHE_TTL = 3600.0  # 1 hora
 FORECAST_CACHE_TTL = 600.0  # 10 minutos
 CACHE_MAXSIZE = 1000
+DEFAULT_TIMEZONE = "America/Manaus"
+CALLBACK_DATA_LIMIT = 64
+ALERT_COOLDOWN_HOURS = 3.0
+DAILY_ALERT_WINDOW_MINUTES = 10
+CHANGE_ALERT_INTERVAL = 1800  # 30 minutos
+DAILY_ALERT_INTERVAL = 60
+LOCATION_BUTTON_TEXT = "📍 Enviar minha localização"
+TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+DAILY_TIME_CHOICES = ("06:00", "07:00", "08:00", "12:00", "18:00", "20:00")
+
+RAIN_CODES = {51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82, 95, 96, 99}
+STORM_CODES = {82, 95, 96, 99}
 
 # Códigos WMO (weather_code) -> (descrição em pt-BR, emoji)
 WMO_CODES: dict[int, tuple[str, str]] = {
@@ -173,16 +195,38 @@ WEEKDAYS_PT = [
     "domingo",
 ]
 
+BOT_COMMANDS_PT = [
+    BotCommand("start", "Abrir menu principal"),
+    BotCommand("clima", "Clima atual de uma cidade (ou favorita)"),
+    BotCommand("horaria", "Previsão hora a hora (próximas 12h)"),
+    BotCommand("previsao", "Previsão dos próximos 5 dias"),
+    BotCommand("cidade", "Definir ou ver sua cidade favorita"),
+    BotCommand("alertas", "Configurar alerta diário e alertas de mudança"),
+    BotCommand("ajuda", "Ver todos os comandos"),
+]
+
 WELCOME_TEXT = (
-    "👋 Olá, {name}! Eu sou o seu <b>bot de clima</b>.\n\n"
-    "Posso te mostrar o <b>tempo atual</b>, a <b>sensação térmica</b> e a "
-    "<b>previsão para os próximos 5 dias</b> de qualquer lugar.\n\n"
-    "<b>Como usar:</b>\n"
-    "• Digite o nome de uma cidade, por exemplo: <code>Manaus</code>\n"
-    "• <code>/clima Manaus</code> — tempo atual\n"
-    "• <code>/previsao Manaus</code> — previsão de 5 dias\n"
-    "• Envie sua <b>localização</b> 📍 (clipe 📎 → Localização) para ver o clima onde você está\n"
-    "• <code>/ajuda</code> — mostra esta ajuda novamente"
+    "👋 Olá, {name}!\n\n"
+    "🌦️ <b>Bot de Clima</b>\n"
+    "Tempo agora, hora a hora, 5 dias, cidade favorita e alertas.\n\n"
+    "{favorite}"
+    "Toque no menu abaixo, digite uma cidade (ex.: <code>Manaus</code>) "
+    "ou envie sua localização 📍."
+)
+
+HELP_TEXT = (
+    "❓ <b>Como usar o bot</b>\n\n"
+    "• <code>/start</code> ou <code>/menu</code> — menu principal\n"
+    "• <code>/clima</code> ou <code>/clima Manaus</code> — tempo atual\n"
+    "• <code>/horaria</code> ou <code>/horaria Manaus</code> — próximas 12 horas\n"
+    "• <code>/previsao</code> ou <code>/previsao Manaus</code> — 5 dias\n"
+    "• <code>/cidade</code> — ver a cidade favorita\n"
+    "• <code>/cidade Manaus</code> — salvar cidade favorita\n"
+    "• <code>/alertas</code> — alerta diário e alertas de mudança\n"
+    "• <code>/alertas diario 07:30</code> — horário personalizado\n"
+    "• Digite o nome de uma cidade a qualquer momento\n"
+    "• Use o botão <b>📍 Enviar minha localização</b> para o clima daí\n\n"
+    "Se você não informar a cidade, uso a sua <b>favorita</b> ⭐."
 )
 
 MSG_CITY_NOT_FOUND = (
@@ -192,11 +236,21 @@ MSG_CITY_NOT_FOUND = (
 )
 MSG_NO_CITY = (
     "🤔 Qual cidade você quer consultar?\n"
-    "Use, por exemplo: <code>{cmd} Manaus</code> ou apenas digite o nome da cidade."
+    "Digite o nome, por exemplo <code>Manaus</code>, envie sua localização 📍 "
+    "ou salve uma favorita com <code>/cidade Manaus</code>."
+)
+MSG_NO_FAVORITE = (
+    "⭐ Você ainda não tem uma cidade favorita.\n\n"
+    "Salve com <code>/cidade Manaus</code>, consulte o clima e toque em "
+    "<b>⭐ Salvar favorita</b>, ou envie sua localização 📍."
 )
 MSG_TIMEOUT = "⏳ O serviço de clima demorou demais para responder. Tente novamente em alguns instantes."
 MSG_API_ERROR = "⚠️ Não consegui obter os dados do clima agora. Tente novamente mais tarde."
 MSG_BAD_BUTTON = "⚠️ Não consegui ler os dados deste botão. Faça uma nova consulta, por favor."
+MSG_NEED_FAVORITE_ALERTS = (
+    "🔔 Para ativar alertas, primeiro salve uma cidade favorita.\n"
+    "Use <code>/cidade Manaus</code> ou consulte o clima e toque em <b>⭐ Salvar favorita</b>."
+)
 
 
 class WeatherError(Exception):
@@ -232,6 +286,12 @@ def describe_weather(code: int | None) -> str:
         return "Condição desconhecida ❓"
     desc, emoji = WMO_CODES.get(int(code), ("Condição desconhecida", "❓"))
     return f"{desc} {emoji}"
+
+
+def weather_emoji(code: int | None) -> str:
+    if code is None:
+        return "❓"
+    return WMO_CODES.get(int(code), ("Condição desconhecida", "❓"))[1]
 
 
 def fmt_temp(value: float | None) -> str:
@@ -286,6 +346,17 @@ def format_rain(daily: dict, index: int, *, forecast: bool = False) -> str:
     if amount < 0.05:
         return "☔ Chuva: sem precipitação prevista"
     return f"☔ Chuva prevista: {fmt_number(amount, 'mm', 1)}"
+
+
+def format_clock(value: str | None) -> str | None:
+    if not value:
+        return None
+    try:
+        if "T" in value:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).strftime("%H:%M")
+        return value[-5:] if len(value) >= 5 else value
+    except ValueError:
+        return None
 
 
 def heat_index_celsius(temp_c: float, humidity: float) -> float:
@@ -360,6 +431,91 @@ def met_symbol_to_wmo(symbol_code: str | None) -> int | None:
     return MET_SYMBOL_TO_WMO.get(base)
 
 
+def parse_hhmm(value: str | None) -> str | None:
+    if not value:
+        return None
+    match = TIME_RE.match(value.strip())
+    if not match:
+        return None
+    return f"{int(match.group(1)):02d}:{match.group(2)}"
+
+
+def zoneinfo_or_default(name: str | None) -> ZoneInfo:
+    candidate = (name or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
+    try:
+        return ZoneInfo(candidate)
+    except ZoneInfoNotFoundError:
+        return ZoneInfo(DEFAULT_TIMEZONE)
+
+
+def timezone_from_offset(offset_hours: int | None) -> str:
+    if offset_hours is None:
+        return DEFAULT_TIMEZONE
+    if int(offset_hours) == -4:
+        return DEFAULT_TIMEZONE
+    # Etc/GMT inverte o sinal: UTC-3 => Etc/GMT+3
+    inverted = -int(offset_hours)
+    sign = "+" if inverted >= 0 else ""
+    return f"Etc/GMT{sign}{inverted}"
+
+
+def resolve_timezone_name(data: dict | None, lon: float | None = None) -> str:
+    if data:
+        tz = data.get("timezone")
+        if isinstance(tz, str) and tz.strip():
+            try:
+                ZoneInfo(tz.strip())
+                return tz.strip()
+            except ZoneInfoNotFoundError:
+                pass
+        offset = data.get("timezone_offset_hours")
+        if offset is None and data.get("utc_offset_seconds") is not None:
+            try:
+                offset = int(round(float(data["utc_offset_seconds"]) / 3600.0))
+            except (TypeError, ValueError):
+                offset = None
+        if offset is not None:
+            return timezone_from_offset(int(offset))
+    if lon is not None:
+        return timezone_from_offset(approx_utc_offset_hours(lon))
+    return DEFAULT_TIMEZONE
+
+
+def forecast_local_now(data: dict) -> datetime:
+    tz_name = resolve_timezone_name(data, data.get("longitude"))
+    return datetime.now(zoneinfo_or_default(tz_name))
+
+
+def is_rain_code(code: int | None) -> bool:
+    return code is not None and int(code) in RAIN_CODES
+
+
+def is_storm_code(code: int | None) -> bool:
+    return code is not None and int(code) in STORM_CODES
+
+
+def weather_recommendation(
+    *,
+    temp: float | None,
+    rain_chance: float | None,
+    precip: float | None,
+    weather_code: int | None,
+    wind: float | None,
+) -> str:
+    raining = is_rain_code(weather_code) or (precip is not None and precip >= 0.2)
+    if is_storm_code(weather_code):
+        return "Há risco de tempestade. Evite áreas abertas e leve capa ou guarda-chuva. ⛈️"
+    if raining or (rain_chance is not None and rain_chance >= 50) or (precip is not None and precip >= 1):
+        return "Leve um guarda-chuva: a chance de chuva está alta. ☔"
+    if wind is not None and wind >= 40:
+        return "Vento forte previsto. Evite guarda-chuva e prenda objetos soltos. 💨"
+    if temp is not None and temp >= 32:
+        return "Dia quente: hidrate-se e prefira sombra nos horários de pico. 🥵"
+    if temp is not None and temp <= 16:
+        return "Está fresco: vale levar um casaco. 🧥"
+    return "Tempo estável para a maior parte do dia. 🌤️"
+
+
 # --------------------------------------------------------------------------- #
 # Acesso às APIs
 # --------------------------------------------------------------------------- #
@@ -429,6 +585,16 @@ async def close_http_client() -> None:
 def coord_key(lat: float, lon: float) -> tuple[float, float]:
     """Chave estável para coordenadas (mesma precisão usada no botão)."""
     return (round(float(lat), 4), round(float(lon), 4))
+
+
+def coords_token(lat: float, lon: float) -> str:
+    lat_r, lon_r = coord_key(lat, lon)
+    return f"{lat_r:.4f},{lon_r:.4f}"
+
+
+def parse_coords_token(token: str) -> tuple[float, float]:
+    lat_s, lon_s = token.split(",", 1)
+    return float(lat_s), float(lon_s)
 
 
 def remember_place(lat: float, lon: float, place: dict) -> None:
@@ -719,9 +885,12 @@ async def _fetch_open_meteo_forecast(lat: float, lon: float) -> tuple[dict, int]
             "latitude": lat,
             "longitude": lon,
             "current": "temperature_2m,relative_humidity_2m,apparent_temperature,"
-            "weather_code,wind_speed_10m",
+            "weather_code,wind_speed_10m,precipitation",
+            "hourly": "temperature_2m,apparent_temperature,precipitation_probability,"
+            "precipitation,weather_code,wind_speed_10m",
             "daily": "weather_code,temperature_2m_max,temperature_2m_min,"
-            "apparent_temperature_max,apparent_temperature_min,precipitation_probability_max",
+            "apparent_temperature_max,apparent_temperature_min,precipitation_probability_max,"
+            "precipitation_sum,sunrise,sunset,uv_index_max",
             "timezone": "auto",
             "forecast_days": 5,
             "wind_speed_unit": "kmh",
@@ -797,15 +966,29 @@ def normalize_met_forecast(payload: dict, lat: float, lon: float) -> dict:
     humidity = instant.get("relative_humidity")
     wind_ms = instant.get("wind_speed")
     wind_kmh = None if wind_ms is None else float(wind_ms) * 3.6
+    precip_now = _step_precip_details(current_step.get("data") or {}).get("precipitation_amount")
     current = {
         "temperature_2m": temp,
         "relative_humidity_2m": humidity,
         "apparent_temperature": apparent_temperature(temp, humidity, wind_kmh),
         "weather_code": met_symbol_to_wmo(_step_symbol(current_step.get("data") or {})),
         "wind_speed_10m": wind_kmh,
+        "precipitation": None if precip_now is None else float(precip_now),
     }
 
     days: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    hourly = {
+        "time": [],
+        "temperature_2m": [],
+        "apparent_temperature": [],
+        "precipitation_probability": [],
+        "precipitation": [],
+        "weather_code": [],
+        "wind_speed_10m": [],
+    }
+    local_now = now_utc + timedelta(hours=offset)
+    hourly_cutoff = local_now - timedelta(minutes=45)
+
     for step in timeseries:
         try:
             local_dt = _parse_utc(step["time"]) + timedelta(hours=offset)
@@ -829,6 +1012,7 @@ def normalize_met_forecast(payload: dict, lat: float, lon: float) -> dict:
         step_humidity = details.get("relative_humidity")
         step_wind_ms = details.get("wind_speed")
         step_wind_kmh = None if step_wind_ms is None else float(step_wind_ms) * 3.6
+        feels = None
         if step_temp is not None:
             bucket["temps"].append(float(step_temp))
             feels = apparent_temperature(step_temp, step_humidity, step_wind_kmh)
@@ -848,6 +1032,15 @@ def normalize_met_forecast(payload: dict, lat: float, lon: float) -> dict:
         if prob is not None:
             current_max = bucket["max_prob"]
             bucket["max_prob"] = float(prob) if current_max is None else max(current_max, float(prob))
+
+        if local_dt >= hourly_cutoff and len(hourly["time"]) < 24:
+            hourly["time"].append(local_dt.strftime("%Y-%m-%dT%H:%M"))
+            hourly["temperature_2m"].append(None if step_temp is None else float(step_temp))
+            hourly["apparent_temperature"].append(feels)
+            hourly["precipitation_probability"].append(None if prob is None else float(prob))
+            hourly["precipitation"].append(None if amount is None else float(amount))
+            hourly["weather_code"].append(wmo)
+            hourly["wind_speed_10m"].append(step_wind_kmh)
 
     local_today = (now_utc + timedelta(hours=offset)).date().isoformat()
     selected_dates = [iso for iso in days if iso >= local_today][:5]
@@ -882,9 +1075,11 @@ def normalize_met_forecast(payload: dict, lat: float, lon: float) -> dict:
     return {
         "latitude": lat,
         "longitude": lon,
+        "timezone": timezone_from_offset(offset),
         "timezone_offset_hours": offset,
         "current": current,
         "daily": daily,
+        "hourly": hourly,
         "provider": "MET Norway",
     }
 
@@ -906,23 +1101,26 @@ async def _fetch_met_norway_forecast(lat: float, lon: float) -> tuple[dict, int]
     return normalize_met_forecast(data, lat_r, lon_r), status
 
 
-async def fetch_forecast(lat: float, lon: float) -> dict:
+async def fetch_forecast(lat: float, lon: float, *, force: bool = False) -> dict:
     """Busca tempo atual + previsão diária de 5 dias, com cache e fallback."""
     key = coord_key(lat, lon)
-    cached = forecast_cache.get(key)
-    if cached is not None:
-        logger.info(
-            "Cache de previsão HIT para (%.4f, %.4f); nenhuma API de clima foi consultada.",
-            key[0],
-            key[1],
-        )
-        return cached
+    if not force:
+        cached = forecast_cache.get(key)
+        if cached is not None:
+            logger.info(
+                "Cache de previsão HIT para (%.4f, %.4f); nenhuma API de clima foi consultada.",
+                key[0],
+                key[1],
+            )
+            return cached
 
     primary_error: ProviderError | None = None
     try:
         data, status = await _fetch_open_meteo_forecast(lat, lon)
         data = dict(data)
         data["provider"] = "Open-Meteo"
+        if not data.get("timezone"):
+            data["timezone"] = resolve_timezone_name(data, lon)
         forecast_cache.set(key, data)
         logger.info(
             "Previsão Open-Meteo OK (HTTP %s) para (%.4f, %.4f).",
@@ -963,6 +1161,72 @@ async def fetch_forecast(lat: float, lon: float) -> dict:
 # --------------------------------------------------------------------------- #
 # Formatação das respostas
 # --------------------------------------------------------------------------- #
+def _hourly_index_now(data: dict) -> int:
+    hourly = data.get("hourly") or {}
+    times = hourly.get("time") or []
+    if not times:
+        return 0
+    now = forecast_local_now(data).replace(tzinfo=None)
+    best = 0
+    for i, stamp in enumerate(times):
+        try:
+            dt = datetime.fromisoformat(str(stamp).replace("Z", ""))
+        except ValueError:
+            continue
+        if dt <= now:
+            best = i
+        else:
+            break
+    return best
+
+
+def upcoming_hourly_slots(data: dict, hours: int = 12) -> list[dict[str, Any]]:
+    hourly = data.get("hourly") or {}
+    times = hourly.get("time") or []
+    start = _hourly_index_now(data)
+    slots: list[dict[str, Any]] = []
+    for i in range(start, min(len(times), start + hours + 1)):
+        def val(key: str, _i: int = i):
+            values = hourly.get(key) or []
+            return values[_i] if _i < len(values) else None
+
+        stamp = times[i]
+        try:
+            dt = datetime.fromisoformat(str(stamp).replace("Z", ""))
+            label = dt.strftime("%H:%M")
+        except ValueError:
+            label = str(stamp)[-5:]
+        slots.append(
+            {
+                "label": label,
+                "temperature": val("temperature_2m"),
+                "feels": val("apparent_temperature"),
+                "probability": val("precipitation_probability"),
+                "precipitation": val("precipitation"),
+                "weather_code": val("weather_code"),
+                "wind": val("wind_speed_10m"),
+            }
+        )
+        if len(slots) >= hours:
+            break
+    return slots
+
+
+def format_hour_rain(slot: dict[str, Any]) -> str:
+    probability = slot.get("probability")
+    amount = slot.get("precipitation")
+    if probability is not None:
+        extra = ""
+        if amount is not None and float(amount) >= 0.05:
+            extra = f" · {fmt_number(amount, 'mm', 1)}"
+        return f"☔ {fmt_number(probability, '%')}{extra}"
+    if amount is None:
+        return "☔ —"
+    if float(amount) < 0.05:
+        return "☔ 0 mm"
+    return f"☔ {fmt_number(amount, 'mm', 1)}"
+
+
 def format_current(place: dict, data: dict) -> str:
     current = data.get("current") or {}
     daily = data.get("daily") or {}
@@ -971,19 +1235,53 @@ def format_current(place: dict, data: dict) -> str:
         values = daily.get(key) or []
         return values[0] if values else None
 
+    rain_chance = today("precipitation_probability_max")
+    precip_now = current.get("precipitation")
+    sunrise = format_clock(today("sunrise"))
+    sunset = format_clock(today("sunset"))
+    uv = today("uv_index_max")
+
     lines = [
         f"📍 <b>{html.escape(place_label(place))}</b>",
         "",
-        f"🌡️ <b>Agora:</b> {describe_weather(current.get('weather_code'))}",
+        f"<b>{describe_weather(current.get('weather_code'))}</b>",
+        "",
         f"🌡️ Temperatura: <b>{fmt_temp(current.get('temperature_2m'))}</b>",
         f"🥵 Sensação térmica: <b>{fmt_temp(current.get('apparent_temperature'))}</b>",
         f"💧 Umidade: {fmt_number(current.get('relative_humidity_2m'), '%')}",
         f"💨 Vento: {fmt_number(current.get('wind_speed_10m'), 'km/h', 1)}",
+        format_rain(daily, 0),
+    ]
+    if precip_now is not None:
+        lines.append(f"🌧️ Precipitação agora: {fmt_number(precip_now, 'mm', 1)}")
+    lines += [
         "",
         f"📅 <b>Hoje:</b> mín. {fmt_temp(today('temperature_2m_min'))} / "
         f"máx. {fmt_temp(today('temperature_2m_max'))}",
-        format_rain(daily, 0),
     ]
+    extras = []
+    if sunrise:
+        extras.append(f"🌅 Nascer do sol: {sunrise}")
+    if sunset:
+        extras.append(f"🌇 Pôr do sol: {sunset}")
+    if uv is not None:
+        extras.append(f"🔆 UV máx.: {fmt_number(uv, '', 1).strip()}")
+    if extras:
+        lines.append("")
+        lines.extend(extras)
+    lines += [
+        "",
+        weather_recommendation(
+            temp=current.get("temperature_2m"),
+            rain_chance=rain_chance,
+            precip=precip_now if precip_now is not None else today("precipitation_sum"),
+            weather_code=current.get("weather_code"),
+            wind=current.get("wind_speed_10m"),
+        ),
+    ]
+    provider = data.get("provider")
+    if provider:
+        lines += ["", f"<i>Fonte: {html.escape(str(provider))}</i>"]
     return "\n".join(lines)
 
 
@@ -1004,19 +1302,392 @@ def format_forecast(place: dict, data: dict) -> str:
             f"máx. {fmt_temp(val('apparent_temperature_max'))}",
             format_rain(daily, i, forecast=True),
         ]
+        uv = val("uv_index_max")
+        if uv is not None:
+            lines.append(f"🔆 UV máx.: {fmt_number(uv, '', 1).strip()}")
+    provider = data.get("provider")
+    if provider:
+        lines += ["", f"<i>Fonte: {html.escape(str(provider))}</i>"]
     return "\n".join(lines)
 
 
-def forecast_button(lat: float, lon: float) -> InlineKeyboardMarkup:
-    data = f"{CALLBACK_PREFIX}{lat:.4f},{lon:.4f}"
+def format_hourly(place: dict, data: dict, hours: int = 12) -> str:
+    slots = upcoming_hourly_slots(data, hours=hours)
+    lines = [
+        f"🕒 <b>Próximas {hours} horas — {html.escape(place_label(place))}</b>",
+        "",
+    ]
+    if not slots:
+        lines.append("Não há previsão hora a hora disponível agora.")
+        return "\n".join(lines)
+    for slot in slots:
+        lines.append(
+            f"<b>{slot['label']}</b>  {weather_emoji(slot.get('weather_code'))}  "
+            f"{fmt_temp(slot.get('temperature'))}  ·  sens. {fmt_temp(slot.get('feels'))}  ·  "
+            f"{format_hour_rain(slot)}"
+        )
+    provider = data.get("provider")
+    if provider:
+        lines += ["", f"<i>Fonte: {html.escape(str(provider))}</i>"]
+    return "\n".join(lines)
+
+
+def format_daily_alert(place: dict, data: dict) -> str:
+    current = data.get("current") or {}
+    daily = data.get("daily") or {}
+
+    def today(key: str):
+        values = daily.get(key) or []
+        return values[0] if values else None
+
+    rec = weather_recommendation(
+        temp=current.get("temperature_2m"),
+        rain_chance=today("precipitation_probability_max"),
+        precip=today("precipitation_sum"),
+        weather_code=current.get("weather_code") or today("weather_code"),
+        wind=current.get("wind_speed_10m"),
+    )
+    lines = [
+        f"⏰ <b>Alerta diário — {html.escape(place_label(place))}</b>",
+        "",
+        f"{weather_emoji(current.get('weather_code'))} {describe_weather(current.get('weather_code'))}",
+        f"🌡️ Agora: <b>{fmt_temp(current.get('temperature_2m'))}</b> "
+        f"(sensação {fmt_temp(current.get('apparent_temperature'))})",
+        f"📅 Hoje: mín. {fmt_temp(today('temperature_2m_min'))} / "
+        f"máx. {fmt_temp(today('temperature_2m_max'))}",
+        format_rain(daily, 0),
+        "",
+        rec,
+    ]
+    return "\n".join(lines)
+
+
+def current_snapshot(data: dict) -> dict[str, Any]:
+    current = data.get("current") or {}
+    precip = current.get("precipitation")
+    code = current.get("weather_code")
+    raining = is_rain_code(code) or (precip is not None and float(precip) >= 0.2)
+    return {
+        "temp": current.get("temperature_2m"),
+        "feels": current.get("apparent_temperature"),
+        "weather_code": code,
+        "wind": current.get("wind_speed_10m"),
+        "precip": precip,
+        "raining": raining,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def detect_weather_changes(
+    previous: dict[str, Any] | None,
+    data: dict,
+    *,
+    hours_ahead: int = 3,
+) -> list[dict[str, str]]:
+    """Detecta chuva/tempestade, virada de temperatura e vento forte."""
+    current = current_snapshot(data)
+    slots = upcoming_hourly_slots(data, hours=hours_ahead + 1)
+    future = slots[1 : hours_ahead + 1] if len(slots) > 1 else slots[:hours_ahead]
+    alerts: list[dict[str, str]] = []
+
+    currently_raining = bool(current.get("raining"))
+    currently_storm = is_storm_code(current.get("weather_code"))
+    upcoming_storm = any(is_storm_code(slot.get("weather_code")) for slot in future)
+    upcoming_rain = any(
+        is_rain_code(slot.get("weather_code"))
+        or (slot.get("precipitation") is not None and float(slot["precipitation"]) >= 0.2)
+        for slot in future
+    )
+    high_prob = any(
+        slot.get("probability") is not None and float(slot["probability"]) >= 70 for slot in future
+    )
+    high_precip = any(
+        slot.get("precipitation") is not None and float(slot["precipitation"]) >= 2 for slot in future
+    )
+    precip_sum = 0.0
+    saw_precip = False
+    for slot in future:
+        if slot.get("precipitation") is not None:
+            precip_sum += float(slot["precipitation"])
+            saw_precip = True
+    if saw_precip and precip_sum >= 2:
+        high_precip = True
+
+    if upcoming_storm and not currently_storm:
+        alerts.append(
+            {
+                "type": "rain",
+                "title": "⛈️ Tempestade se aproximando",
+                "body": "Há sinal de tempestade nas próximas 1–3 horas. Vale se proteger e evitar áreas abertas.",
+            }
+        )
+    elif (not currently_raining) and (upcoming_rain or high_prob or high_precip):
+        reason = []
+        if high_prob:
+            reason.append("chance de chuva ≥ 70%")
+        if high_precip:
+            reason.append("precipitação ≥ 2 mm")
+        if upcoming_rain and not reason:
+            reason.append("chuva prevista nas próximas horas")
+        detail = ", ".join(reason) if reason else "mudança nas próximas horas"
+        alerts.append(
+            {
+                "type": "rain",
+                "title": "🌧️ Chuva se aproximando",
+                "body": f"A previsão indica chuva em breve ({detail}). Leve um guarda-chuva.",
+            }
+        )
+
+    temp_now = current.get("temp")
+    temp_alert = False
+    temp_body = ""
+    if (
+        previous
+        and previous.get("temp") is not None
+        and temp_now is not None
+        and abs(float(temp_now) - float(previous["temp"])) >= 5
+    ):
+        delta = float(temp_now) - float(previous["temp"])
+        direction = "subiu" if delta > 0 else "caiu"
+        temp_alert = True
+        temp_body = (
+            f"A temperatura {direction} {fmt_temp(abs(delta))} desde a última checagem "
+            f"(agora {fmt_temp(temp_now)})."
+        )
+    elif temp_now is not None and future:
+        future_temps = [slot.get("temperature") for slot in future if slot.get("temperature") is not None]
+        if future_temps:
+            target = future_temps[-1]
+            if abs(float(target) - float(temp_now)) >= 5:
+                delta = float(target) - float(temp_now)
+                direction = "subir" if delta > 0 else "cair"
+                temp_alert = True
+                temp_body = (
+                    f"A temperatura deve {direction} cerca de {fmt_temp(abs(delta))} "
+                    f"nas próximas 3 horas (agora {fmt_temp(temp_now)})."
+                )
+    if temp_alert:
+        alerts.append(
+            {
+                "type": "temp",
+                "title": "🌡️ Virada brusca de temperatura",
+                "body": temp_body,
+            }
+        )
+
+    wind_now = current.get("wind")
+    strong_now = wind_now is not None and float(wind_now) >= 40
+    strong_soon = any(slot.get("wind") is not None and float(slot["wind"]) >= 40 for slot in future)
+    if strong_now or strong_soon:
+        peak = float(wind_now) if wind_now is not None else 0.0
+        for slot in future:
+            if slot.get("wind") is not None:
+                peak = max(peak, float(slot["wind"]))
+        alerts.append(
+            {
+                "type": "wind",
+                "title": "💨 Vento forte",
+                "body": f"Rajadas/vento em torno de {fmt_number(peak, 'km/h', 1)}. Redobre a atenção.",
+            }
+        )
+    return alerts
+
+
+def should_send_daily_alert(
+    now_local: datetime,
+    alert_time: str,
+    last_sent_date: str | None,
+    *,
+    window_minutes: int = DAILY_ALERT_WINDOW_MINUTES,
+) -> bool:
+    parsed = parse_hhmm(alert_time)
+    if not parsed:
+        return False
+    if last_sent_date == now_local.date().isoformat():
+        return False
+    hour, minute = (int(part) for part in parsed.split(":"))
+    scheduled = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    delta = (now_local - scheduled).total_seconds()
+    return 0 <= delta < window_minutes * 60
+
+
+def format_change_alert(place: dict, alert: dict[str, str]) -> str:
+    return (
+        f"{alert['title']}\n"
+        f"📍 <b>{html.escape(place_label(place))}</b>\n\n"
+        f"{html.escape(alert['body'])}"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Teclados
+# --------------------------------------------------------------------------- #
+def assert_callback_data(data: str) -> str:
+    encoded = data.encode("utf-8")
+    if len(encoded) > CALLBACK_DATA_LIMIT:
+        raise ValueError(f"callback_data excede {CALLBACK_DATA_LIMIT} bytes: {data!r}")
+    return data
+
+
+def location_reply_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(LOCATION_BUTTON_TEXT, request_location=True)]],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="Digite uma cidade ou use o menu",
+    )
+
+
+def main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
-        [[InlineKeyboardButton("📅 Previsão 5 dias", callback_data=data)]]
+        [
+            [
+                InlineKeyboardButton("🌤️ Clima agora", callback_data=assert_callback_data("m:now")),
+                InlineKeyboardButton("🕒 Por horário", callback_data=assert_callback_data("m:hr")),
+            ],
+            [
+                InlineKeyboardButton("📅 Previsão 5 dias", callback_data=assert_callback_data("m:5d")),
+                InlineKeyboardButton("⭐ Minha cidade", callback_data=assert_callback_data("m:fav")),
+            ],
+            [
+                InlineKeyboardButton("🔔 Alertas", callback_data=assert_callback_data("m:al")),
+                InlineKeyboardButton("❓ Ajuda", callback_data=assert_callback_data("m:help")),
+            ],
+        ]
+    )
+
+
+def weather_actions_keyboard(lat: float, lon: float, *, is_favorite: bool) -> InlineKeyboardMarkup:
+    token = coords_token(lat, lon)
+    fav_label = "⭐ Favorita ✓" if is_favorite else "⭐ Salvar favorita"
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🕒 Por horário", callback_data=assert_callback_data(f"h:{token}")),
+                InlineKeyboardButton("📅 5 dias", callback_data=assert_callback_data(f"d:{token}")),
+            ],
+            [
+                InlineKeyboardButton("🔄 Atualizar", callback_data=assert_callback_data(f"r:{token}")),
+                InlineKeyboardButton(fav_label, callback_data=assert_callback_data(f"f:{token}")),
+            ],
+            [
+                InlineKeyboardButton("🔔 Alertas", callback_data=assert_callback_data("m:al")),
+                InlineKeyboardButton("🏠 Menu", callback_data=assert_callback_data("m:home")),
+            ],
+        ]
+    )
+
+
+def forecast_nav_keyboard(lat: float, lon: float) -> InlineKeyboardMarkup:
+    token = coords_token(lat, lon)
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🌤️ Clima agora", callback_data=assert_callback_data(f"n:{token}")),
+                InlineKeyboardButton("🕒 Por horário", callback_data=assert_callback_data(f"h:{token}")),
+            ],
+            [
+                InlineKeyboardButton("🏠 Menu", callback_data=assert_callback_data("m:home")),
+            ],
+        ]
+    )
+
+
+def alerts_keyboard(user: dict[str, Any] | None) -> InlineKeyboardMarkup:
+    daily_on = bool(user and user.get("daily_alert_enabled"))
+    change_on = bool(user and user.get("change_alerts_enabled"))
+    rows = [
+        [
+            InlineKeyboardButton(
+                "⏰ Diário: ON" if daily_on else "⏰ Ativar diário",
+                callback_data=assert_callback_data("al:d0" if daily_on else "al:d1"),
+            ),
+            InlineKeyboardButton(
+                "⚡ Mudança: ON" if change_on else "⚡ Ativar mudança",
+                callback_data=assert_callback_data("al:c0" if change_on else "al:c1"),
+            ),
+        ],
+        [
+            InlineKeyboardButton(label, callback_data=assert_callback_data(f"al:t{label.replace(':', '')}"))
+            for label in DAILY_TIME_CHOICES[:3]
+        ],
+        [
+            InlineKeyboardButton(label, callback_data=assert_callback_data(f"al:t{label.replace(':', '')}"))
+            for label in DAILY_TIME_CHOICES[3:]
+        ],
+        [
+            InlineKeyboardButton("🔔 Testar alerta", callback_data=assert_callback_data("al:test")),
+            InlineKeyboardButton("🏠 Menu", callback_data=assert_callback_data("m:home")),
+        ],
+    ]
+    return InlineKeyboardMarkup(rows)
+
+
+def collect_all_callback_data() -> list[str]:
+    """Lista callback_data gerados pelos teclados (para testes do limite de 64 bytes)."""
+    samples = [
+        main_menu_keyboard(),
+        weather_actions_keyboard(-3.1019, -60.025, is_favorite=False),
+        weather_actions_keyboard(-90.0, -180.0, is_favorite=True),
+        forecast_nav_keyboard(12.3456, -123.4567),
+        alerts_keyboard({"daily_alert_enabled": True, "change_alerts_enabled": False}),
+        alerts_keyboard({"daily_alert_enabled": False, "change_alerts_enabled": True}),
+    ]
+    values: list[str] = []
+    for markup in samples:
+        for row in markup.inline_keyboard:
+            for button in row:
+                if button.callback_data:
+                    values.append(button.callback_data)
+    return values
+
+
+def favorite_line(user: dict[str, Any] | None) -> str:
+    place = db.favorite_place(user)
+    if not place:
+        return "⭐ Nenhuma cidade favorita ainda.\n\n"
+    return f"⭐ Favorita: <b>{html.escape(place_label(place))}</b>\n\n"
+
+
+def alerts_status_text(user: dict[str, Any] | None) -> str:
+    place = db.favorite_place(user)
+    city = html.escape(place_label(place)) if place else "não definida"
+    tz = (user or {}).get("timezone") or DEFAULT_TIMEZONE
+    daily_on = bool(user and user.get("daily_alert_enabled"))
+    daily_time = (user or {}).get("daily_alert_time") or db.DEFAULT_DAILY_TIME
+    change_on = bool(user and user.get("change_alerts_enabled"))
+    return (
+        "🔔 <b>Alertas</b>\n\n"
+        f"⭐ Cidade: <b>{city}</b>\n"
+        f"🕒 Fuso: <code>{html.escape(str(tz))}</code>\n"
+        f"⏰ Alerta diário: <b>{'ligado' if daily_on else 'desligado'}</b>"
+        f" às <b>{html.escape(str(daily_time))}</b>\n"
+        f"⚡ Alertas de mudança: <b>{'ligados' if change_on else 'desligados'}</b>\n\n"
+        "O alerta diário envia o resumo do dia no horário local da cidade.\n"
+        "Os alertas de mudança avisam chuva/tempestade, virada de temperatura (≥ 5 °C) "
+        "e vento forte (≥ 40 km/h), no máximo a cada 3 horas por tipo.\n\n"
+        "Horário personalizado: <code>/alertas diario 07:30</code>"
     )
 
 
 # --------------------------------------------------------------------------- #
 # Handlers do Telegram
 # --------------------------------------------------------------------------- #
+def _user_ids(update: Update) -> tuple[int, int] | None:
+    user = update.effective_user
+    chat = update.effective_chat
+    if user is None or chat is None:
+        return None
+    return user.id, chat.id
+
+
+def remember_interaction(update: Update) -> dict[str, Any] | None:
+    ids = _user_ids(update)
+    if ids is None:
+        return None
+    return db.ensure_user(ids[0], ids[1])
+
+
 async def _reply_error(update: Update, exc: WeatherError) -> None:
     if isinstance(exc, CityNotFoundError):
         text = MSG_CITY_NOT_FOUND.format(city=html.escape(str(exc)))
@@ -1027,6 +1698,65 @@ async def _reply_error(update: Update, exc: WeatherError) -> None:
         await message.reply_text(text, parse_mode=ParseMode.HTML)
 
 
+async def resolve_place_from_coords(lat: float, lon: float) -> dict:
+    cached_place = place_cache.get(coord_key(lat, lon))
+    if cached_place is not None:
+        return dict(cached_place)
+    place = await reverse_geocode_bounded(lat, lon)
+    if place.get("name") == "Sua localização":
+        place = {"name": f"Coordenadas {lat:.2f}, {lon:.2f}".replace(".", ",")}
+    return place
+
+
+async def load_place_and_forecast(
+    lat: float, lon: float, *, force: bool = False
+) -> tuple[dict, dict]:
+    forecast_result, place_result = await asyncio.gather(
+        fetch_forecast(lat, lon, force=force),
+        resolve_place_from_coords(lat, lon),
+        return_exceptions=True,
+    )
+    if isinstance(forecast_result, WeatherError):
+        raise forecast_result
+    if isinstance(forecast_result, BaseException):
+        raise forecast_result
+    place = place_result if isinstance(place_result, dict) else {"name": "Sua localização"}
+    return place, forecast_result
+
+
+def store_view(update: Update, place: dict, lat: float, lon: float, data: dict) -> None:
+    ids = _user_ids(update)
+    if ids is None:
+        return
+    tz = resolve_timezone_name(data, lon)
+    db.save_last_view(ids[0], ids[1], place, lat, lon, tz)
+    remember_place(lat, lon, place)
+
+
+async def send_weather_card(
+    update: Update,
+    place: dict,
+    data: dict,
+    lat: float,
+    lon: float,
+    *,
+    edit: bool = False,
+) -> None:
+    user = remember_interaction(update)
+    store_view(update, place, lat, lon, data)
+    markup = weather_actions_keyboard(
+        lat, lon, is_favorite=db.is_favorite_coords(user, lat, lon)
+    )
+    text = format_current(place, data)
+    query = update.callback_query
+    if edit and query and query.message:
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        return
+    message = update.effective_message
+    if message:
+        await message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
 async def send_current_for_city(update: Update, city: str) -> None:
     try:
         place = await geocode_city(city)
@@ -1034,10 +1764,21 @@ async def send_current_for_city(update: Update, city: str) -> None:
     except WeatherError as exc:
         await _reply_error(update, exc)
         return
+    await send_weather_card(update, place, data, place["latitude"], place["longitude"])
+
+
+async def send_hourly_for_city(update: Update, city: str) -> None:
+    try:
+        place = await geocode_city(city)
+        data = await fetch_forecast(place["latitude"], place["longitude"])
+    except WeatherError as exc:
+        await _reply_error(update, exc)
+        return
+    store_view(update, place, place["latitude"], place["longitude"], data)
     await update.effective_message.reply_text(
-        format_current(place, data),
+        format_hourly(place, data),
         parse_mode=ParseMode.HTML,
-        reply_markup=forecast_button(place["latitude"], place["longitude"]),
+        reply_markup=forecast_nav_keyboard(place["latitude"], place["longitude"]),
     )
 
 
@@ -1048,50 +1789,285 @@ async def send_forecast_for_city(update: Update, city: str) -> None:
     except WeatherError as exc:
         await _reply_error(update, exc)
         return
+    store_view(update, place, place["latitude"], place["longitude"], data)
     await update.effective_message.reply_text(
-        format_forecast(place, data), parse_mode=ParseMode.HTML
+        format_forecast(place, data),
+        parse_mode=ParseMode.HTML,
+        reply_markup=forecast_nav_keyboard(place["latitude"], place["longitude"]),
     )
 
 
+async def resolve_city_arg(
+    update: Update, city: str, *, kind: str
+) -> tuple[str | None, dict | None]:
+    """Retorna (cidade digitada, favorita) ou envia orientação e (None, None)."""
+    city = city.strip()
+    if city:
+        return city, None
+    user = remember_interaction(update)
+    favorite = db.favorite_place(user)
+    if favorite:
+        return None, favorite
+    message = update.effective_message
+    if message:
+        await message.reply_text(
+            MSG_NO_CITY if kind != "cidade" else MSG_NO_FAVORITE,
+            parse_mode=ParseMode.HTML,
+            reply_markup=location_reply_keyboard(),
+        )
+    return None, None
+
+
+async def send_for_favorite(update: Update, favorite: dict, *, mode: str, force: bool = False) -> None:
+    lat = float(favorite["latitude"])
+    lon = float(favorite["longitude"])
+    try:
+        data = await fetch_forecast(lat, lon, force=force)
+    except WeatherError as exc:
+        await _reply_error(update, exc)
+        return
+    place = {
+        "name": favorite.get("name"),
+        "admin1": favorite.get("admin1"),
+        "country": favorite.get("country"),
+    }
+    if mode == "current":
+        await send_weather_card(update, place, data, lat, lon)
+    elif mode == "hourly":
+        store_view(update, place, lat, lon, data)
+        await update.effective_message.reply_text(
+            format_hourly(place, data),
+            parse_mode=ParseMode.HTML,
+            reply_markup=forecast_nav_keyboard(lat, lon),
+        )
+    else:
+        store_view(update, place, lat, lon, data)
+        await update.effective_message.reply_text(
+            format_forecast(place, data),
+            parse_mode=ParseMode.HTML,
+            reply_markup=forecast_nav_keyboard(lat, lon),
+        )
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_row = remember_interaction(update)
     user = update.effective_user
     name = html.escape(user.first_name) if user and user.first_name else "tudo bem"
+    text = WELCOME_TEXT.format(name=name, favorite=favorite_line(user_row))
     await update.effective_message.reply_text(
-        WELCOME_TEXT.format(name=name), parse_mode=ParseMode.HTML
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=location_reply_keyboard(),
+    )
+    await update.effective_message.reply_text(
+        "Escolha uma opção:",
+        reply_markup=main_menu_keyboard(),
+    )
+
+
+async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await start(update, context)
+
+
+async def ajuda_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    remember_interaction(update)
+    await update.effective_message.reply_text(
+        HELP_TEXT,
+        parse_mode=ParseMode.HTML,
+        reply_markup=main_menu_keyboard(),
     )
 
 
 async def clima_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    city = " ".join(context.args or []).strip()
-    if not city:
-        await update.effective_message.reply_text(
-            MSG_NO_CITY.format(cmd="/clima"), parse_mode=ParseMode.HTML
-        )
-        return
-    await send_current_for_city(update, city)
+    city, favorite = await resolve_city_arg(
+        update, " ".join(context.args or []), kind="clima"
+    )
+    if city:
+        await send_current_for_city(update, city)
+    elif favorite:
+        await send_for_favorite(update, favorite, mode="current")
+
+
+async def horaria_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    city, favorite = await resolve_city_arg(
+        update, " ".join(context.args or []), kind="horaria"
+    )
+    if city:
+        await send_hourly_for_city(update, city)
+    elif favorite:
+        await send_for_favorite(update, favorite, mode="hourly")
 
 
 async def previsao_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    city, favorite = await resolve_city_arg(
+        update, " ".join(context.args or []), kind="previsao"
+    )
+    if city:
+        await send_forecast_for_city(update, city)
+    elif favorite:
+        await send_for_favorite(update, favorite, mode="forecast")
+
+
+async def cidade_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = remember_interaction(update)
     city = " ".join(context.args or []).strip()
     if not city:
+        favorite = db.favorite_place(user)
+        if not favorite:
+            await update.effective_message.reply_text(
+                MSG_NO_FAVORITE,
+                parse_mode=ParseMode.HTML,
+                reply_markup=location_reply_keyboard(),
+            )
+            return
         await update.effective_message.reply_text(
-            MSG_NO_CITY.format(cmd="/previsao"), parse_mode=ParseMode.HTML
+            f"⭐ Sua cidade favorita é <b>{html.escape(place_label(favorite))}</b>.\n"
+            f"Fuso: <code>{html.escape(str(favorite.get('timezone') or DEFAULT_TIMEZONE))}</code>\n\n"
+            "Para trocar: <code>/cidade Ji-Paraná</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=main_menu_keyboard(),
         )
         return
-    await send_forecast_for_city(update, city)
+    try:
+        place = await geocode_city(city)
+        data = await fetch_forecast(place["latitude"], place["longitude"])
+    except WeatherError as exc:
+        await _reply_error(update, exc)
+        return
+    ids = _user_ids(update)
+    if ids is None:
+        return
+    tz = resolve_timezone_name(data, place["longitude"])
+    db.save_favorite(ids[0], ids[1], place, place["latitude"], place["longitude"], tz)
+    await update.effective_message.reply_text(
+        f"⭐ Cidade favorita salva: <b>{html.escape(place_label(place))}</b>.\n"
+        "Agora <code>/clima</code>, <code>/horaria</code> e <code>/previsao</code> "
+        "usam essa cidade quando você não informar outra.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=weather_actions_keyboard(
+            place["latitude"], place["longitude"], is_favorite=True
+        ),
+    )
+    await send_weather_card(
+        update, place, data, place["latitude"], place["longitude"]
+    )
+
+
+async def alertas_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = remember_interaction(update)
+    args = [a.strip() for a in (context.args or []) if a.strip()]
+    ids = _user_ids(update)
+    if ids is None:
+        return
+    if args:
+        head = args[0].casefold()
+        if head in {"diario", "diário", "daily"} and len(args) >= 2:
+            value = args[1].casefold()
+            if value in {"on", "ligar", "ativar"}:
+                if not db.favorite_place(user):
+                    await update.effective_message.reply_text(
+                        MSG_NEED_FAVORITE_ALERTS, parse_mode=ParseMode.HTML
+                    )
+                    return
+                user = db.set_daily_alert(ids[0], ids[1], enabled=True)
+            elif value in {"off", "desligar", "desativar"}:
+                user = db.set_daily_alert(ids[0], ids[1], enabled=False)
+            else:
+                parsed = parse_hhmm(args[1])
+                if not parsed:
+                    await update.effective_message.reply_text(
+                        "Use um horário no formato HH:MM, por exemplo <code>/alertas diario 07:30</code>.",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    return
+                if not db.favorite_place(user):
+                    await update.effective_message.reply_text(
+                        MSG_NEED_FAVORITE_ALERTS, parse_mode=ParseMode.HTML
+                    )
+                    return
+                user = db.set_daily_alert(ids[0], ids[1], enabled=True, time_hhmm=parsed)
+        elif head in {"mudanca", "mudança", "change"} and len(args) >= 2:
+            value = args[1].casefold()
+            enabled = value in {"on", "ligar", "ativar"}
+            if enabled and not db.favorite_place(user):
+                await update.effective_message.reply_text(
+                    MSG_NEED_FAVORITE_ALERTS, parse_mode=ParseMode.HTML
+                )
+                return
+            if value in {"on", "ligar", "ativar", "off", "desligar", "desativar"}:
+                user = db.set_change_alerts(ids[0], ids[1], enabled)
+        elif head in {"teste", "testar"}:
+            await send_test_alert(update, user)
+            return
+    await update.effective_message.reply_text(
+        alerts_status_text(user),
+        parse_mode=ParseMode.HTML,
+        reply_markup=alerts_keyboard(user),
+    )
+
+
+async def send_test_alert(update: Update, user: dict[str, Any] | None) -> None:
+    favorite = db.favorite_place(user)
+    if not favorite:
+        last = (user or {}).get("last_view")
+        if last and last.get("latitude") is not None:
+            favorite = last
+        else:
+            await update.effective_message.reply_text(
+                MSG_NEED_FAVORITE_ALERTS, parse_mode=ParseMode.HTML
+            )
+            return
+    try:
+        data = await fetch_forecast(float(favorite["latitude"]), float(favorite["longitude"]))
+    except WeatherError as exc:
+        await _reply_error(update, exc)
+        return
+    place = {
+        "name": favorite.get("name"),
+        "admin1": favorite.get("admin1"),
+        "country": favorite.get("country"),
+    }
+    detected = detect_weather_changes(db.snapshot_from_user(user), data)
+    lines = [
+        "🔔 <b>Teste de alerta</b>",
+        "",
+        format_daily_alert(place, data),
+    ]
+    if detected:
+        lines += ["", "<b>Mudanças detectadas agora:</b>"]
+        for alert in detected:
+            lines += ["", format_change_alert(place, alert)]
+    else:
+        lines += [
+            "",
+            "Nenhuma mudança brusca agora. Este é só um teste — os alertas reais "
+            "chegam quando chuva, temperatura ou vento mudarem de forma relevante.",
+        ]
+    await update.effective_message.reply_text(
+        "\n".join(lines),
+        parse_mode=ParseMode.HTML,
+        reply_markup=alerts_keyboard(user),
+    )
 
 
 async def city_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     city = (update.effective_message.text or "").strip()
-    if not city:
+    if not city or city == LOCATION_BUTTON_TEXT:
+        if city == LOCATION_BUTTON_TEXT:
+            await update.effective_message.reply_text(
+                "📍 Toque no botão de localização do teclado para enviar o pino, "
+                "ou digite o nome da cidade.",
+                reply_markup=location_reply_keyboard(),
+            )
         return
     await send_current_for_city(update, city)
 
 
 async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
-        "🤷 Não conheço esse comando.\n\n" + WELCOME_TEXT.format(name="tudo bem"),
+        "🤷 Não conheço esse comando.\n\n" + HELP_TEXT,
         parse_mode=ParseMode.HTML,
+        reply_markup=main_menu_keyboard(),
     )
 
 
@@ -1100,58 +2076,225 @@ async def location_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if location is None:
         return
     lat, lon = location.latitude, location.longitude
-    # Busca o clima e o nome do lugar ao mesmo tempo.
-    forecast_result, place_result = await asyncio.gather(
-        fetch_forecast(lat, lon), reverse_geocode_bounded(lat, lon), return_exceptions=True
-    )
-    if isinstance(forecast_result, WeatherError):
-        await _reply_error(update, forecast_result)
-        return
-    if isinstance(forecast_result, BaseException):
-        raise forecast_result
-    data = forecast_result
-    place = place_result if isinstance(place_result, dict) else {"name": "Sua localização"}
-    await update.effective_message.reply_text(
-        format_current(place, data),
-        parse_mode=ParseMode.HTML,
-        reply_markup=forecast_button(lat, lon),
-    )
-
-
-async def forecast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    await query.answer()
     try:
-        lat_s, lon_s = (query.data or "")[len(CALLBACK_PREFIX):].split(",")
-        lat, lon = float(lat_s), float(lon_s)
+        place, data = await load_place_and_forecast(lat, lon)
+    except WeatherError as exc:
+        await _reply_error(update, exc)
+        return
+    await send_weather_card(update, place, data, lat, lon)
+
+
+async def _coords_from_callback(query) -> tuple[float, float] | None:
+    raw = query.data or ""
+    try:
+        _, token = raw.split(":", 1)
+        return parse_coords_token(token)
     except ValueError:
         await query.message.reply_text(MSG_BAD_BUTTON)
+        return None
+
+
+async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    action = (query.data or "")[2:]
+    user = remember_interaction(update)
+    if action in {"home", "menu"}:
+        name = "tudo bem"
+        if update.effective_user and update.effective_user.first_name:
+            name = html.escape(update.effective_user.first_name)
+        await query.message.reply_text(
+            WELCOME_TEXT.format(name=name, favorite=favorite_line(user)),
+            parse_mode=ParseMode.HTML,
+            reply_markup=main_menu_keyboard(),
+        )
+        return
+    if action == "help":
+        await query.message.reply_text(
+            HELP_TEXT, parse_mode=ParseMode.HTML, reply_markup=main_menu_keyboard()
+        )
+        return
+    if action == "al":
+        await query.message.reply_text(
+            alerts_status_text(user),
+            parse_mode=ParseMode.HTML,
+            reply_markup=alerts_keyboard(user),
+        )
+        return
+    if action == "fav":
+        favorite = db.favorite_place(user)
+        if not favorite:
+            await query.message.reply_text(
+                MSG_NO_FAVORITE,
+                parse_mode=ParseMode.HTML,
+                reply_markup=location_reply_keyboard(),
+            )
+            return
+        await query.message.reply_text(
+            f"⭐ Sua cidade favorita é <b>{html.escape(place_label(favorite))}</b>.\n"
+            "Use os botões abaixo ou <code>/clima</code> para ver o tempo agora.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=weather_actions_keyboard(
+                favorite["latitude"], favorite["longitude"], is_favorite=True
+            ),
+        )
         return
 
-    # Se o lugar já é conhecido (consulta anterior ou localização), não chama o Nominatim.
-    cached_place = place_cache.get(coord_key(lat, lon))
-    if cached_place is not None:
-        place = dict(cached_place)
+    favorite = db.favorite_place(user)
+    last = (user or {}).get("last_view")
+    target = favorite or last
+    if action in {"now", "hr", "5d"}:
+        if not target or target.get("latitude") is None:
+            await query.message.reply_text(
+                MSG_NO_CITY, parse_mode=ParseMode.HTML, reply_markup=location_reply_keyboard()
+            )
+            return
+        lat = float(target["latitude"])
+        lon = float(target["longitude"])
         try:
-            data = await fetch_forecast(lat, lon)
+            place, data = await load_place_and_forecast(lat, lon)
         except WeatherError as exc:
             await _reply_error(update, exc)
             return
-    else:
-        forecast_result, place_result = await asyncio.gather(
-            fetch_forecast(lat, lon), reverse_geocode_bounded(lat, lon), return_exceptions=True
-        )
-        if isinstance(forecast_result, WeatherError):
-            await _reply_error(update, forecast_result)
+        if target.get("name"):
+            place = {
+                "name": target.get("name"),
+                "admin1": target.get("admin1"),
+                "country": target.get("country"),
+            }
+        if action == "now":
+            await send_weather_card(update, place, data, lat, lon)
+        elif action == "hr":
+            store_view(update, place, lat, lon, data)
+            await query.message.reply_text(
+                format_hourly(place, data),
+                parse_mode=ParseMode.HTML,
+                reply_markup=forecast_nav_keyboard(lat, lon),
+            )
+        else:
+            store_view(update, place, lat, lon, data)
+            await query.message.reply_text(
+                format_forecast(place, data),
+                parse_mode=ParseMode.HTML,
+                reply_markup=forecast_nav_keyboard(lat, lon),
+            )
+
+
+async def weather_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    data_cb = query.data or ""
+    prefix = data_cb.split(":", 1)[0]
+    # Compatibilidade com o botão antigo prev:lat,lon
+    if data_cb.startswith("prev:"):
+        prefix = "d"
+        try:
+            lat, lon = parse_coords_token(data_cb[len("prev:") :])
+        except ValueError:
+            await query.message.reply_text(MSG_BAD_BUTTON)
             return
-        if isinstance(forecast_result, BaseException):
-            raise forecast_result
-        data = forecast_result
-        place = place_result if isinstance(place_result, dict) else {"name": "Sua localização"}
-    if place.get("name") == "Sua localização":
-        place = {"name": f"Coordenadas {lat:.2f}, {lon:.2f}".replace(".", ",")}
-    await query.message.reply_text(format_forecast(place, data), parse_mode=ParseMode.HTML)
-    return
+    else:
+        parsed = await _coords_from_callback(query)
+        if parsed is None:
+            return
+        lat, lon = parsed
+
+    force = prefix == "r"
+    try:
+        place, data = await load_place_and_forecast(lat, lon, force=force)
+    except WeatherError as exc:
+        await _reply_error(update, exc)
+        return
+
+    user = remember_interaction(update)
+    if prefix in {"n", "r"}:
+        await send_weather_card(update, place, data, lat, lon, edit=(prefix == "r"))
+        return
+    if prefix == "h":
+        store_view(update, place, lat, lon, data)
+        await query.message.reply_text(
+            format_hourly(place, data),
+            parse_mode=ParseMode.HTML,
+            reply_markup=forecast_nav_keyboard(lat, lon),
+        )
+        return
+    if prefix == "d":
+        store_view(update, place, lat, lon, data)
+        await query.message.reply_text(
+            format_forecast(place, data),
+            parse_mode=ParseMode.HTML,
+            reply_markup=forecast_nav_keyboard(lat, lon),
+        )
+        return
+    if prefix == "f":
+        ids = _user_ids(update)
+        if ids is None:
+            return
+        tz = resolve_timezone_name(data, lon)
+        db.save_favorite(ids[0], ids[1], place, lat, lon, tz)
+        markup = weather_actions_keyboard(lat, lon, is_favorite=True)
+        try:
+            await query.edit_message_reply_markup(reply_markup=markup)
+        except Exception:  # noqa: BLE001
+            pass
+        await query.message.reply_text(
+            f"⭐ Favorita salva: <b>{html.escape(place_label(place))}</b>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+
+async def alerts_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    user = remember_interaction(update)
+    ids = _user_ids(update)
+    if ids is None:
+        return
+    action = (query.data or "")[3:]
+    if action in {"d1", "c1"} and not db.favorite_place(user):
+        await query.message.reply_text(MSG_NEED_FAVORITE_ALERTS, parse_mode=ParseMode.HTML)
+        return
+    if action == "d1":
+        user = db.set_daily_alert(ids[0], ids[1], enabled=True)
+    elif action == "d0":
+        user = db.set_daily_alert(ids[0], ids[1], enabled=False)
+    elif action == "c1":
+        user = db.set_change_alerts(ids[0], ids[1], True)
+        # primeira leitura vira baseline, sem disparar alerta imediato de temperatura
+        favorite = db.favorite_place(user)
+        if favorite:
+            try:
+                data = await fetch_forecast(float(favorite["latitude"]), float(favorite["longitude"]))
+                db.save_weather_snapshot(ids[0], current_snapshot(data))
+            except WeatherError:
+                pass
+    elif action == "c0":
+        user = db.set_change_alerts(ids[0], ids[1], False)
+    elif action.startswith("t") and len(action) == 5 and action[1:].isdigit():
+        parsed = parse_hhmm(f"{action[1:3]}:{action[3:5]}")
+        if parsed:
+            if not db.favorite_place(user):
+                await query.message.reply_text(
+                    MSG_NEED_FAVORITE_ALERTS, parse_mode=ParseMode.HTML
+                )
+                return
+            user = db.set_daily_alert(ids[0], ids[1], enabled=True, time_hhmm=parsed)
+    elif action == "test":
+        await send_test_alert(update, user)
+        return
+    try:
+        await query.edit_message_text(
+            alerts_status_text(user),
+            parse_mode=ParseMode.HTML,
+            reply_markup=alerts_keyboard(user),
+        )
+    except Exception:  # noqa: BLE001
+        await query.message.reply_text(
+            alerts_status_text(user),
+            parse_mode=ParseMode.HTML,
+            reply_markup=alerts_keyboard(user),
+        )
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1165,15 +2308,119 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
             pass
 
 
+# --------------------------------------------------------------------------- #
+# Jobs em segundo plano
+# --------------------------------------------------------------------------- #
+async def daily_alert_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    users = db.users_with_daily_alerts()
+    if not users:
+        return
+    cache: dict[tuple[float, float], dict] = {}
+    for user in users:
+        tz = zoneinfo_or_default(user.get("timezone") or DEFAULT_TIMEZONE)
+        now_local = datetime.now(tz)
+        if not should_send_daily_alert(
+            now_local, user.get("daily_alert_time") or db.DEFAULT_DAILY_TIME, user.get("last_daily_sent_date")
+        ):
+            continue
+        lat, lon = float(user["lat"]), float(user["lon"])
+        key = coord_key(lat, lon)
+        try:
+            if key not in cache:
+                cache[key] = await fetch_forecast(lat, lon)
+            data = cache[key]
+        except WeatherError as exc:
+            logger.warning("Alerta diário: falha ao buscar clima de %s: %s", user.get("city_name"), exc)
+            continue
+        place = db.favorite_place(user) or {"name": user.get("city_name") or "Sua cidade"}
+        try:
+            await context.bot.send_message(
+                chat_id=user["chat_id"],
+                text=format_daily_alert(place, data),
+                parse_mode=ParseMode.HTML,
+            )
+            db.mark_daily_sent(user["user_id"], now_local.date().isoformat())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Falha ao enviar alerta diário para %s: %s", user["user_id"], exc)
+
+
+async def change_alert_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    users = db.users_with_change_alerts()
+    if not users:
+        return
+    cache: dict[tuple[float, float], dict] = {}
+    now = datetime.now(timezone.utc)
+    for user in users:
+        lat, lon = float(user["lat"]), float(user["lon"])
+        key = coord_key(lat, lon)
+        try:
+            if key not in cache:
+                cache[key] = await fetch_forecast(lat, lon)
+            data = cache[key]
+        except WeatherError as exc:
+            logger.warning(
+                "Alerta de mudança: falha ao buscar clima de %s: %s", user.get("city_name"), exc
+            )
+            continue
+        previous = db.snapshot_from_user(user)
+        alerts = detect_weather_changes(previous, data)
+        db.save_weather_snapshot(user["user_id"], current_snapshot(data))
+        place = db.favorite_place(user) or {"name": user.get("city_name") or "Sua cidade"}
+        for alert in alerts:
+            if db.cooldown_active(
+                user["user_id"], alert["type"], hours=ALERT_COOLDOWN_HOURS, now=now
+            ):
+                logger.info(
+                    "Alerta %s suprimido por cooldown para usuário %s.",
+                    alert["type"],
+                    user["user_id"],
+                )
+                continue
+            try:
+                await context.bot.send_message(
+                    chat_id=user["chat_id"],
+                    text=format_change_alert(place, alert),
+                    parse_mode=ParseMode.HTML,
+                )
+                db.set_cooldown(user["user_id"], alert["type"], now)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Falha ao enviar alerta de mudança para %s: %s", user["user_id"], exc
+                )
+
+
+def schedule_jobs(app: Application) -> bool:
+    jq = app.job_queue
+    if jq is None:
+        logger.error(
+            "JobQueue indisponível. Instale python-telegram-bot[webhooks,job-queue] "
+            "para alertas diários e de mudança."
+        )
+        return False
+    jq.run_repeating(daily_alert_job, interval=DAILY_ALERT_INTERVAL, first=20, name="daily-alerts")
+    jq.run_repeating(
+        change_alert_job, interval=CHANGE_ALERT_INTERVAL, first=45, name="change-alerts"
+    )
+    logger.info("JobQueue ativo: alerta diário a cada 60s e mudança a cada 30 min.")
+    return True
+
+
 def build_application(token: str) -> Application:
     app = Application.builder().token(token).build()
-    app.add_handler(CommandHandler(["start", "ajuda", "help"], start))
+    app.add_handler(CommandHandler(["start"], start))
+    app.add_handler(CommandHandler(["menu"], menu_command))
+    app.add_handler(CommandHandler(["ajuda", "help"], ajuda_command))
     app.add_handler(CommandHandler("clima", clima_command))
+    app.add_handler(CommandHandler("horaria", horaria_command))
     app.add_handler(CommandHandler("previsao", previsao_command))
+    app.add_handler(CommandHandler("cidade", cidade_command))
+    app.add_handler(CommandHandler("alertas", alertas_command))
     app.add_handler(MessageHandler(filters.LOCATION, location_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, city_text))
     app.add_handler(MessageHandler(filters.COMMAND, unknown_command))
-    app.add_handler(CallbackQueryHandler(forecast_callback, pattern=f"^{CALLBACK_PREFIX}"))
+    app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^m:"))
+    app.add_handler(CallbackQueryHandler(alerts_callback, pattern=r"^al:"))
+    app.add_handler(CallbackQueryHandler(weather_callback, pattern=r"^(h|d|r|f|n|prev):"))
     app.add_error_handler(error_handler)
     app.post_init = _post_init
     app.post_shutdown = _post_shutdown
@@ -1182,11 +2429,19 @@ def build_application(token: str) -> Application:
 
 async def _post_init(app: Application) -> None:
     get_http_client()
+    db.init_db()
+    try:
+        await app.bot.set_my_commands(BOT_COMMANDS_PT, language_code="pt")
+        await app.bot.set_my_commands(BOT_COMMANDS_PT)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Não foi possível registrar os comandos do bot: %s", exc)
+    schedule_jobs(app)
     logger.info("Cliente HTTP compartilhado iniciado.")
 
 
 async def _post_shutdown(app: Application) -> None:
     await close_http_client()
+    db.close_db()
     logger.info("Cliente HTTP compartilhado encerrado.")
 
 
@@ -1270,6 +2525,7 @@ def main() -> None:
         print(f"❌ Configuração inválida: {exc}", file=sys.stderr)
         sys.exit(1)
 
+    db.init_db()
     app = build_application(token)
     if config["mode"] == "webhook":
         install_health_route()
