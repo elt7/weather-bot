@@ -1,1 +1,101 @@
-# weather-bot
+# 🌦️ Bot de Clima para o Telegram
+
+Bot em Python que mostra o **tempo atual**, a **sensação térmica**, umidade, vento, chance de chuva e a **previsão para os próximos 5 dias** de qualquer cidade.
+
+Os dados de clima vêm da [Open-Meteo](https://open-meteo.com/), que é gratuita e **não exige chave de API**. Você só precisa do token do seu bot no Telegram.
+
+## O que o bot faz
+
+- `/start` e `/ajuda` — mensagem de boas-vindas com as instruções de uso.
+- Digite o nome de uma cidade (ex.: `Manaus`) ou use `/clima Manaus` — mostra o tempo atual.
+- `/previsao Manaus` — mostra a previsão dos próximos 5 dias.
+- Envie sua **localização** 📍 pelo Telegram — mostra o clima de onde você está.
+- Botão **📅 Previsão 5 dias** abaixo do tempo atual — abre a previsão daquele local.
+
+## Como configurar
+
+### 1. Crie o bot e pegue o token
+
+1. No Telegram, abra uma conversa com o **@BotFather**.
+2. Envie `/newbot`.
+3. Escolha um nome de exibição (ex.: `Meu Bot de Clima`) e um nome de usuário terminado em `bot` (ex.: `meu_clima_diego_bot`).
+4. O BotFather vai responder com um **token**, algo como `123456789:ABC...`. Guarde esse token e não compartilhe com ninguém.
+
+### 2. Crie o ambiente virtual e instale as dependências
+
+É necessário **Python 3.10 ou superior**.
+
+**Linux / macOS:**
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+**Windows (PowerShell):**
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+### 3. Configure o token
+
+Copie o arquivo de exemplo e coloque o seu token:
+
+```bash
+cp .env.example .env
+```
+
+No Windows: `copy .env.example .env`
+
+Abra o arquivo `.env` e substitua o valor pelo token recebido do BotFather:
+
+```
+TELEGRAM_BOT_TOKEN=123456789:seu_token_aqui
+```
+
+### 4. Rode o bot
+
+```bash
+python bot.py
+```
+
+Quando aparecer `Bot iniciado`, abra o seu bot no Telegram e envie `/start`.
+Para parar o bot, pressione `Ctrl+C` no terminal.
+
+## Hospedar de graça 24/7 na nuvem (Render, Railway, Koyeb)
+
+O bot funciona em dois modos:
+
+- **Polling** (padrão): usado quando `WEBHOOK_URL` **não** está definida. Ideal para rodar no seu computador.
+- **Webhook**: usado quando `WEBHOOK_URL` está definida. O bot escuta em `0.0.0.0:$PORT` e recebe as mensagens pela URL pública HTTPS, em um caminho secreto gerado a partir do token.
+
+Passo a passo:
+
+1. Suba este repositório para o **GitHub** (não envie o arquivo `.env`).
+2. Crie um serviço na plataforma escolhida e conecte o repositório:
+   - **Render**: crie um **Web Service** (plano Free) usando o `Dockerfile`, ou use **New > Blueprint**, que lê o `render.yaml` automaticamente.
+   - **Railway**: crie um projeto a partir do repositório do GitHub. Ele usa o `Dockerfile` (ou o `Procfile`). Gere um domínio público em **Settings > Networking**.
+   - **Koyeb**: crie um **Web Service** a partir do GitHub, usando o `Dockerfile`, e copie a URL pública do serviço.
+3. Em **variáveis de ambiente**, adicione:
+   - `TELEGRAM_BOT_TOKEN` = o token do @BotFather
+   - `WEBHOOK_URL` = a URL pública HTTPS do serviço, por exemplo `https://telegram-weather-bot.onrender.com`
+4. Faça o deploy. Nos logs deve aparecer `Bot iniciado em modo webhook`. Depois envie `/start` para o bot no Telegram.
+
+Dicas:
+
+- No plano gratuito do Render, o serviço "dorme" após um tempo sem acessos. Um monitor externo gratuito (como o UptimeRobot) acessando a URL a cada poucos minutos ajuda a mantê-lo acordado.
+- Se quiser rodar como *worker* com polling (Railway, por exemplo), basta **não** definir `WEBHOOK_URL`.
+
+## Problemas comuns
+
+- **`TELEGRAM_BOT_TOKEN não encontrado`**: confira se o arquivo `.env` existe na mesma pasta do `bot.py` e se o token foi preenchido.
+- **`Unauthorized` / token inválido**: o token está errado ou foi revogado. Gere outro no @BotFather (comando `/token`).
+- **Cidade não encontrada**: confira a grafia ou informe o estado junto, por exemplo `Belém, PA`.
+
+## Observação
+
+Para descobrir o nome da cidade a partir de uma localização enviada, o bot consulta o serviço gratuito Nominatim (OpenStreetMap). Se esse serviço não responder, o clima continua sendo mostrado normalmente, apenas sem o nome da cidade.

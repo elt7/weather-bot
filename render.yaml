@@ -1,0 +1,15 @@
+# Blueprint do Render para o bot de clima
+# Como usar: no Render, escolha "New > Blueprint" e selecione o repositório do GitHub.
+services:
+  - type: web
+    name: telegram-weather-bot
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false   # cole o token do @BotFather no painel do Render
+      - key: WEBHOOK_URL
+        sync: false   # ex.: https://telegram-weather-bot.onrender.com
