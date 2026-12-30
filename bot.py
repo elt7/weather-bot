@@ -10,6 +10,8 @@ A única configuração necessária é o TELEGRAM_BOT_TOKEN (token do @BotFather
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
+from email.utils import parsedate_to_datetime
 import hashlib
 import html
 import logging
@@ -18,7 +20,8 @@ import os
 import re
 import sys
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -526,6 +529,8 @@ class TTLCache:
         self.ttl = ttl
         self.maxsize = maxsize
         self._data: OrderedDict[Any, tuple[float, Any]] = OrderedDict()
+        self._pending: dict[Any, asyncio.Task] = {}
+        self._waiters: dict[Any, int] = {}
         self.hits = 0
         self.misses = 0
 
@@ -535,7 +540,7 @@ class TTLCache:
             self.misses += 1
             return None
         expires, value = item
-        if expires < time.monotonic():
+        if expires <= time.monotonic():
             del self._data[key]
             self.misses += 1
             return None
@@ -548,6 +553,31 @@ class TTLCache:
         self._data.move_to_end(key)
         while len(self._data) > self.maxsize:
             self._data.popitem(last=False)
+
+    async def get_or_load(
+        self, key: Any, load: Callable[[], Awaitable[dict]], *, force: bool = False
+    ) -> dict:
+        """Uma consulta por chave, mesmo com atualizações simultâneas."""
+        if not force:
+            cached = self.get(key)
+            if cached is not None:
+                return deepcopy(cached)
+        task = self._pending.get(key)
+        if task is None:
+            task = asyncio.create_task(load())
+            self._pending[key] = task
+            self._waiters[key] = 0
+        self._waiters[key] += 1
+        try:
+            # Um timeout individual não deve cancelar a busca de outro usuário.
+            return deepcopy(await asyncio.shield(task))
+        finally:
+            self._waiters[key] -= 1
+            if not self._waiters[key]:
+                del self._waiters[key]
+                del self._pending[key]
+                if not task.done():
+                    task.cancel()
 
     def __len__(self) -> int:
         return len(self._data)
@@ -606,6 +636,57 @@ def _status_label(status: int | None) -> str:
     return str(status) if status is not None else "n/a"
 
 
+class ProviderLimit:
+    """Espaça inícios de requisições por provedor no processo do bot."""
+
+    def __init__(self, interval: float, daily: int | None = None) -> None:
+        self.interval = interval
+        self.daily = daily
+        self.starts: deque[float] = deque()
+        self.lock = asyncio.Lock()
+        self.next_start = 0.0
+        self.blocked_until = 0.0
+
+    async def acquire(self, provider: str) -> None:
+        async with self.lock:
+            now = time.monotonic()
+            if self.next_start > now:
+                await asyncio.sleep(self.next_start - now)
+                now = time.monotonic()
+            if now < self.blocked_until:
+                raise ProviderError(provider, "pausa após HTTP 429", status=429)
+            if self.daily is not None:
+                while self.starts and self.starts[0] <= now - 86400:
+                    self.starts.popleft()
+                if len(self.starts) >= self.daily:
+                    raise ProviderError(provider, "limite diário local", status=429)
+                self.starts.append(now)
+            self.next_start = now + self.interval
+
+    def pause(self, retry_after: str | None) -> None:
+        seconds = 60.0
+        if retry_after:
+            try:
+                seconds = int(retry_after)
+            except ValueError:
+                try:
+                    seconds = parsedate_to_datetime(retry_after).timestamp() - time.time()
+                except (ValueError, TypeError, OverflowError):
+                    pass
+        self.blocked_until = max(self.blocked_until, time.monotonic() + max(self.interval, seconds))
+
+
+_open_meteo_limit = ProviderLimit(1.0, daily=10_000)
+_nominatim_limit = ProviderLimit(1.1)
+_limits = {
+    GEOCODING_URL: _open_meteo_limit,
+    FORECAST_URL: _open_meteo_limit,
+    NOMINATIM_SEARCH_URL: _nominatim_limit,
+    REVERSE_GEOCODE_URL: _nominatim_limit,
+    MET_NORWAY_URL: ProviderLimit(1.0),
+}
+
+
 async def _request_json(
     url: str,
     params: dict,
@@ -621,6 +702,8 @@ async def _request_json(
         kwargs["timeout"] = timeout
     if headers:
         kwargs["headers"] = headers
+    limit = _limits[url]
+    await limit.acquire(provider)
     try:
         response = await client.get(url, params=params, **kwargs)
     except httpx.TimeoutException as exc:
@@ -629,6 +712,8 @@ async def _request_json(
         raise ProviderError(provider, f"erro de rede: {exc}") from exc
 
     status = response.status_code
+    if status == 429:
+        limit.pause(response.headers.get("Retry-After"))
     if status >= 400:
         raise ProviderError(provider, f"HTTP {status}", status=status)
     if status == 203:
@@ -731,14 +816,13 @@ async def _nominatim_geocode(city: str) -> dict | None:
             break
         except ProviderError as exc:
             last_error = exc
-            retryable = exc.timeout or (exc.status is not None and exc.status >= 429)
+            retryable = exc.timeout or (exc.status is not None and exc.status >= 500)
             if attempt == 0 and retryable:
                 logger.warning(
                     "Nominatim Search falhou (HTTP %s): %s. Tentando novamente.",
                     _status_label(exc.status),
                     exc,
                 )
-                await asyncio.sleep(1.1)
                 continue
             raise
     else:
@@ -766,13 +850,14 @@ async def geocode_city(city: str) -> dict:
     """Busca uma cidade pelo nome. Retorna o primeiro resultado da Open-Meteo."""
     city = city.strip()
     cache_key = " ".join(city.casefold().split())
-    cached = geocode_cache.get(cache_key)
-    if cached is not None:
-        return dict(cached)
-    place = await _geocode_city_uncached(city)
-    geocode_cache.set(cache_key, dict(place))
-    remember_place(place["latitude"], place["longitude"], place)
-    return place
+
+    async def load() -> dict:
+        place = await _geocode_city_uncached(city)
+        geocode_cache.set(cache_key, place)
+        remember_place(place["latitude"], place["longitude"], place)
+        return place
+
+    return await geocode_cache.get_or_load(cache_key, load)
 
 
 async def _geocode_city_uncached(city: str) -> dict:
@@ -800,7 +885,6 @@ async def _geocode_city_uncached(city: str) -> dict:
     try:
         place = await _nominatim_geocode(city)
         if place is None and "," in city:
-            await asyncio.sleep(1.1)  # política do Nominatim: no máximo 1 req/s
             place = await _nominatim_geocode(city.split(",")[0].strip())
     except ProviderError as fallback_exc:
         logger.warning(
@@ -824,32 +908,35 @@ async def _geocode_city_uncached(city: str) -> dict:
 
 async def reverse_geocode(lat: float, lon: float) -> dict:
     """Descobre o nome do lugar a partir das coordenadas (usa cache; opcional)."""
+    return await place_cache.get_or_load(
+        coord_key(lat, lon), lambda: _reverse_geocode_uncached(lat, lon)
+    )
+
+
+async def _reverse_geocode_uncached(lat: float, lon: float) -> dict:
     fallback = {"name": "Sua localização"}
-    cached = place_cache.get(coord_key(lat, lon))
-    if cached is not None:
-        return dict(cached)
     try:
-        response = await get_http_client().get(
+        data, _ = await _request_json(
             REVERSE_GEOCODE_URL,
-            params={
+            {
                 "lat": lat,
                 "lon": lon,
                 "format": "jsonv2",
                 "zoom": 10,
                 "accept-language": "pt-BR",
             },
+            provider="Nominatim Reverse",
             headers=nominatim_headers(),
             timeout=REVERSE_GEOCODE_TIMEOUT,
         )
-        response.raise_for_status()
-        data = response.json()
-    except (httpx.HTTPError, ValueError) as exc:
-        status = getattr(getattr(exc, "response", None), "status_code", None)
+    except ProviderError as exc:
         logger.info(
             "Geocodificação reversa Nominatim indisponível (HTTP %s): %s",
-            _status_label(status),
+            _status_label(exc.status),
             exc,
         )
+        return fallback
+    if not isinstance(data, dict) or not isinstance(data.get("address"), dict):
         return fallback
     address = data.get("address") or {}
     name = (
@@ -1104,16 +1191,13 @@ async def _fetch_met_norway_forecast(lat: float, lon: float) -> tuple[dict, int]
 async def fetch_forecast(lat: float, lon: float, *, force: bool = False) -> dict:
     """Busca tempo atual + previsão diária de 5 dias, com cache e fallback."""
     key = coord_key(lat, lon)
-    if not force:
-        cached = forecast_cache.get(key)
-        if cached is not None:
-            logger.info(
-                "Cache de previsão HIT para (%.4f, %.4f); nenhuma API de clima foi consultada.",
-                key[0],
-                key[1],
-            )
-            return cached
+    return await forecast_cache.get_or_load(
+        key, lambda: _forecast_uncached(lat, lon), force=force
+    )
 
+
+async def _forecast_uncached(lat: float, lon: float) -> dict:
+    key = coord_key(lat, lon)
     primary_error: ProviderError | None = None
     try:
         data, status = await _fetch_open_meteo_forecast(lat, lon)
